@@ -1,0 +1,20 @@
+import {client,until,near} from './client.js';
+const c=client();
+// Use a separate synthetic pickup point so a repeat demo has its own nearest rider.
+const origin={lat:near.lat+0.01+Math.random()*.03,lng:near.lng+0.01+Math.random()*.03};
+const {riders:[r],restaurants:[s],customers:[a]}=await c.actors(1,1,1,2,origin);
+const o=await c.create(a,s,undefined,{delivery_location:{lat:origin.lat+.012,lng:origin.lng+.012}});
+console.log('1. New order',o.id,o.status,o.total);
+console.log('2. Paid',(await c.pay(o)).paid);
+console.log('3. Restaurant',(await c.set(o.id,s,'ACCEPTED')).status);
+await c.ping(r,origin);
+await c.set(o.id,s,'READY');
+const offer=await until(async()=>(await c.offers(r)).find(x=>x.order_id===o.id),15000);
+console.log('4. Worker issued',offer.offer_id);
+await c.accept(r,offer);
+console.log('5. Assigned',(await c.get(o,a)).rider_id);
+await c.set(o.id,r,'PICKED_UP');
+await c.ping(r,{lat:origin.lat+.008,lng:origin.lng+.008});
+const result=await c.request('support/ask',a,{order_id:o.id,question:'Where is my order?'});
+console.log('6. Support',result.answer);
+console.log('7. Rider',(await c.set(o.id,r,'DELIVERED')).status);

@@ -1,0 +1,91 @@
+import {HttpError,check,one,readBody,parseBody,response} from './common.js';
+import {allow,authenticate,verifyWebhook,riderOnly,limit} from './auth.js';
+import {ping,provision} from './actors.js';
+import {createOrder,pay,changeStatus} from './orders.js';
+import {offersFor,accept,background} from './dispatch.js';
+import {snapshot,stream} from './tracking.js';
+import {ask,ops} from './support.js';
+import {spec,docs} from './docs.js';
+
+async function route(req,env,ctx) {
+  const db=env.DB;
+  const path=new URL(req.url).pathname.replace(/\/$/,'') || '/';
+  const get=req.method==='GET',post=req.method==='POST';
+  const json=async()=>parseBody(await readBody(req));
+  const wake=()=>{
+    // The local Node runner has independent queue workers. Edge jobs start after yielding.
+    if(ctx) ctx.waitUntil(background(env).catch(e=>console.error('Dispatch retry',e)));
+  };
+  if(get && (path==='/' || path==='/docs')) return new Response(docs,{headers:{'content-type':'text/html; charset=utf-8'}});
+  if(get && path==='/openapi.json') return response(spec);
+  if(get && path==='/health') {
+    const result=await one(db,'SELECT count(*) AS queued FROM orders WHERE due_ms IS NOT NULL');
+    return response({ok:true,queued:result.queued});
+  }
+  check(db && env.JWT_SECRET?.length>=32 && env.WEBHOOK_SECRET,503,'UNCONFIGURED','Server configuration incomplete');
+  if(post && path==='/api/eval/actors') {
+    check(env.EVAL_ENABLED==='true',404,'NOT_FOUND','Evaluation disabled');
+    limit('eval:'+(req.headers.get('cf-connecting-ip')||'local'),60);
+    return response(await provision(env,await json()),201);
+  }
+  if(post && path==='/api/payments/webhook') {
+    const raw=await readBody(req);
+    await verifyWebhook(env.WEBHOOK_SECRET,req.headers.get('x-signature'),raw);
+    return response(await pay(db,parseBody(raw)));
+  }
+  const a=await authenticate(req,env.JWT_SECRET);
+  limit('requests:'+a.sub,2400);
+  if(post && path==='/api/orders') {
+    const r=await createOrder(db,a,await json(),req.headers.get('idempotency-key'));
+    return response(r.order,r.created?201:200);
+  }
+  if(post && path==='/api/support/ask') {
+    limit('support:'+a.sub,30);
+    return response(await ask(db,a,await json()));
+  }
+  if(get && path==='/api/admin/delays') return response(await ops(db,a));
+  const order=/^\/api\/orders\/([^/]+)(?:\/(status|track))?$/.exec(path);
+  if(order) {
+    const [,id,action]=order;
+    if(post && action==='status') {
+      const result=await changeStatus(db,a,id,await json());
+      if(['READY','DELIVERED','CANCELLED'].includes(result.status)) wake();
+      return response(result);
+    }
+    if(get && action==='track') {
+      allow(a,'customer','admin');
+      return stream(req,env,a,await snapshot(db,a,id));
+    }
+    if(get && !action) return response(await snapshot(db,a,id));
+  }
+  const rider=/^\/api\/riders\/([^/]+)\/(location|offers)(?:\/([^/]+)\/accept)?$/.exec(path);
+  if(rider) {
+    const [,id,action,offer]=rider;
+    riderOnly(a,id);
+    if(post && action==='location' && !offer) {
+      const result=await ping(db,id,await json());
+      wake();
+      return response(result);
+    }
+    if(get && action==='offers' && !offer) {
+      const result=await offersFor(db,id);
+      wake();
+      return response(result);
+    }
+    if(post && action==='offers' && offer) {
+      wake();
+      return response(await accept(db,id,offer));
+    }
+  }
+  throw new HttpError(404,'NOT_FOUND','No such endpoint');
+}
+export default {
+  async fetch(req,env,ctx) {
+    try { return await route(req,env,ctx); }
+    catch(err) {
+      if(err instanceof HttpError) return response({error:{code:err.code,message:err.message}},err.status);
+      console.error('Request failed',err);
+      return response({error:{code:'INTERNAL',message:'Unexpected server error'}},500);
+    }
+  }
+};

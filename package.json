@@ -1,0 +1,17 @@
+{
+  "name": "trayce-dispatch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env local/server.js",
+    "setup": "node scripts/setup.js",
+    "test": "node --test tests/*.test.js",
+    "simulate": "node --env-file-if-exists=.env scripts/simulate.js",
+    "demo": "node --env-file-if-exists=.env scripts/demo.js",
+    "token": "node --env-file-if-exists=.env scripts/admin.js"
+  }
+}

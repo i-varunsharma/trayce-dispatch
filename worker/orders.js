@@ -1,0 +1,110 @@
+import {check, coords, int, str, sql, one, valid, uid, NOW} from './common.js';
+import {allow} from './auth.js';
+
+export function money(value) {
+  const cents=Math.round(value*100);
+  valid(typeof value==='number' && Math.abs(value*100-cents)<0.00001,'Use a numeric amount with at most two decimals');
+  return int(cents,1,1000000000,'amount');
+}
+function canonical(x) {
+  if (Array.isArray(x)) return x.map(canonical);
+  if (x && typeof x==='object') return Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])]));
+  return x;
+}
+export function orderJson(o) {
+  return {id:o.id,status:o.status,total:o.total/100,paid:!!o.payment_id,
+    customer_id:o.customer_id,restaurant_id:o.restaurant_id,rider_id:o.rider_id,
+    delivery_location:{lat:o.lat,lng:o.lng},items:JSON.parse(o.items),
+    created_at:new Date(o.created_ms).toISOString(),updated_at:new Date(o.updated_ms).toISOString()};
+}
+export function owner(a,o) {
+  check(o,404,'NOT_FOUND','Unknown order');
+  check(a.role==='admin' || o[a.role+'_id']===a.sub,403,'FORBIDDEN','This order belongs to another actor');
+  return o;
+}
+export async function createOrder(db,a,body,key) {
+  allow(a,'customer');
+  str(key,'Idempotency-Key');
+  valid(!('customer_id' in body) || body.customer_id===a.sub,'Customer must match token');
+  const restaurant=str(body.restaurant_id,'restaurant_id');
+  const items=body.items??[];
+  valid(Array.isArray(items) && items.length<=100 && (!('items' in body) || items.length>0),'Provide 1 to 100 items');
+  let sum=0, allPriced=items.length>0;
+  for(const item of items) {
+    valid(item && typeof item==='object' && !Array.isArray(item),'Invalid item');
+    str(item.name??item.item_id??item.id??item.menu_item_id??item.sku,'item name or id');
+    const qty=int(item.quantity??item.qty??1,1,1000,'quantity');
+    const price=item.price??item.unit_price;
+    if(price===undefined) allPriced=false;
+    else sum+=money(price)*qty;
+  }
+  const amount=body.total??body.amount;
+  valid(amount!==undefined || allPriced,'Provide total or priced items');
+  const total=amount===undefined?int(sum,1,1000000000,'total'):money(amount);
+  valid(!allPriced || sum===total,'Total does not match items');
+  const destination=body.delivery_location??body.delivery_address??body.dropoff??body.customer_location??body.delivery;
+  const p=destination ? coords(destination) : null;
+  if (destination!==undefined) valid(!!p,'Invalid destination');
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical(body))));
+  const fingerprint=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+  const id=uid();
+  // The unique constraint decides which request wins, even across servers.
+  const [,lookup]=await db.batch([
+    sql(db,`INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,status,created_ms,updated_ms)
+      SELECT ?,c.id,r.id,?,?,?,?,coalesce(?,c.lat),coalesce(?,c.lng),'PLACED',${NOW},${NOW}
+      FROM actors c JOIN actors r ON r.id=? AND r.role='restaurant'
+      WHERE c.id=? AND c.role='customer' ON CONFLICT(customer_id,idem) DO NOTHING`,
+      id,key,fingerprint,total,JSON.stringify(items),p?.lat??null,p?.lng??null,restaurant,a.sub),
+    sql(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key)
+  ]);
+  const o=lookup.results[0];
+  check(o,404,'NOT_FOUND','Unknown restaurant or customer');
+  check(o.fingerprint===fingerprint,409,'KEY_CONFLICT','This key has different order data');
+  return {order:orderJson(o),created:o.id===id};
+}
+
+export async function pay(db,b) {
+  const event=str(b.id,'payment id');
+  valid(b.type==='payment.succeeded','Unsupported payment event');
+  const order=str(b.data?.order_id,'order_id');
+  const amount=money(b.data?.amount);
+  // payment_id doubles as a durable, unique receipt. Never overwrite an earlier payment.
+  const paid=await one(db,`UPDATE OR IGNORE orders SET payment_id=?,updated_ms=${NOW}
+    WHERE id=? AND total=? AND status='PLACED' AND payment_id IS NULL RETURNING *`,event,order,amount);
+  if (!paid) {
+    const current=await one(db,'SELECT total FROM orders WHERE id=?',order);
+    check(current,404,'NOT_FOUND','Unknown order');
+    check(current.total===amount,422,'AMOUNT_MISMATCH','Amount must match order total');
+    check(false,409,'PAYMENT_CONFLICT','Event already processed, order paid or closed');
+  }
+  return {received:true,...orderJson(paid)};
+}
+const transitions={
+  ACCEPTED:['PLACED','restaurant'], READY:['ACCEPTED','restaurant'],
+  PICKED_UP:['READY','rider'], DELIVERED:['PICKED_UP','rider']
+};
+export async function changeStatus(db,a,id,b) {
+  const target=str(b.status,'status');
+  const cancel=target==='CANCELLED';
+  valid(cancel || Object.hasOwn(transitions,target),'Unknown target status');
+  const before=owner(a,await one(db,'SELECT * FROM orders WHERE id=?',id));
+  if(cancel) allow(a,'customer','restaurant','admin');
+  else allow(a,transitions[target][1],'admin');
+  const from=cancel ? (a.role==='customer'?['PLACED','ACCEPTED']:['PLACED','ACCEPTED','READY'])
+    : [transitions[target][0]];
+  check(from.includes(before.status),409,'INVALID_TRANSITION','Illegal transition from '+before.status);
+  check(cancel || before.payment_id,409,'PAYMENT_REQUIRED','Confirm payment before accepting');
+  const ready=target==='READY';
+  // Setting due_ms and READY is one write. A process crash cannot lose a committed job.
+  const changes=[sql(db,`UPDATE orders SET status=?,updated_ms=${NOW},
+    ready_ms=CASE WHEN ?=1 THEN ${NOW} ELSE ready_ms END,
+    due_ms=CASE WHEN ?=1 THEN ${NOW} ELSE NULL END
+    WHERE id=? AND status=? AND (?!='PICKED_UP' OR rider_id IS NOT NULL)
+      AND (?='admin' OR ?!='rider' OR rider_id=?) RETURNING *`,
+    target,+ready,+ready,id,before.status,target,a.role,a.role,a.sub)];
+  if(cancel) changes.push(sql(db,`UPDATE offers SET state='CANCELLED' WHERE order_id=? AND state='PENDING'
+    AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='CANCELLED')`,id,id));
+  const [out]=await db.batch(changes);
+  check(out.results.length,409,'STATE_CONFLICT','Order changed or has no assigned rider');
+  return orderJson(out.results[0]);
+}
