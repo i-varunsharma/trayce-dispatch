@@ -23,12 +23,15 @@ async function route(req,env,ctx) {
     return response({ok:true,queued:result.queued});
   }
   check(db && env.JWT_SECRET?.length>=32 && env.WEBHOOK_SECRET,503,'UNCONFIGURED','Server configuration incomplete');
+  // Only the transport supplies this address. Forwarded headers are untrusted.
+  const peer=env.peerAddress||'unknown';
   if(post && path==='/api/eval/actors') {
     check(env.EVAL_ENABLED==='true',404,'NOT_FOUND','Evaluation disabled');
-    limit('eval:'+(req.headers.get('cf-connecting-ip')||'local'),60);
+    limit('eval:'+peer,60);
     return response(await provision(env,await json()),201);
   }
   if(post && path==='/api/payments/webhook') {
+    limit('webhook:'+peer,2400);
     const raw=await readBody(req);
     await verifyWebhook(env.WEBHOOK_SECRET,req.headers.get('x-signature'),raw);
     return response(await pay(db,parseBody(raw)));
@@ -73,6 +76,8 @@ async function route(req,env,ctx) {
       return response(result);
     }
     if(post && action==='offers' && offer) {
+      const raw=await readBody(req);
+      if(raw.length) parseBody(raw);
       wake();
       return response(await accept(db,id,offer));
     }

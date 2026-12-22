@@ -28,9 +28,14 @@ export async function authenticate(req,secret) {
     if (parts.length!==3 || parts[0]!==jwtHeader) throw Error();
     const [header,payload,sig]=parts;
     if (!await crypto.subtle.verify('HMAC',await key(secret),decode(sig),utf8.encode(header+'.'+payload))) throw Error();
-    const a=JSON.parse(new TextDecoder().decode(decode(payload)));
-    if (!a.sub || a.iss!=='trayce' || a.aud!=='api' || !Number.isInteger(a.exp) ||
-        a.exp<=Date.now()/1000 || !['admin','customer','rider','restaurant'].includes(a.role)) throw Error();
+    const a=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(decode(payload)));
+    const now=Math.floor(Date.now()/1000);
+    if (typeof a.sub!=='string' || !a.sub.trim() || a.iss!=='trayce' || a.aud!=='api' ||
+        !Number.isSafeInteger(a.exp) || a.exp<=now ||
+        !['admin','customer','rider','restaurant'].includes(a.role)) throw Error();
+    for(const time of [a.iat,a.nbf]) {
+      if(time!==undefined && (!Number.isSafeInteger(time) || time>now)) throw Error();
+    }
     return a;
   } catch { throw new HttpError(401,'UNAUTHORIZED','Missing, invalid or expired bearer token'); }
 }
@@ -50,15 +55,16 @@ export async function verifyWebhook(secret,signature,raw) {
   const sig=Uint8Array.from(m[2].match(/../g), b=>parseInt(b,16));
   check(await crypto.subtle.verify('HMAC',await key(secret),sig,data),401,'INVALID_SIGNATURE','Invalid signature');
 }
-// Per process or edge isolate. Authenticated quotas are keyed by actor, never shared by the load simulator.
+// Fixed one-minute windows per process. Do not evict live limits under key churn.
 const buckets=new Map();
+let currentMinute;
 export function limit(id,max) {
-  const window=Math.floor(Date.now()/60000);
-  let b=buckets.get(id);
-  if (b?.window!==window) {
-    if (buckets.size>=10000) buckets.delete(buckets.keys().next().value);
-    b={window,count:0};
-    buckets.set(id,b);
+  const minute=Math.floor(Date.now()/60000);
+  if(minute!==currentMinute) {
+    buckets.clear();
+    currentMinute=minute;
   }
-  check(++b.count<=max,429,'RATE_LIMITED','Try again next minute');
+  const count=buckets.get(id)??0;
+  check(count<max && (count>0 || buckets.size<10000),429,'RATE_LIMITED','Try again next minute');
+  buckets.set(id,count+1);
 }

@@ -3,7 +3,7 @@ import {issue} from './auth.js';
 
 export async function provision(env,body) {
   const origin=coords(body.near);
-  const capacity=int(body.rider_capacity??2,1,10,'rider_capacity');
+  const capacity=int(body.rider_capacity===undefined?2:body.rider_capacity,1,10,'rider_capacity');
   const out={riders:[],restaurants:[],customers:[]};
   const inserts=[], tokens=[];
   for (const role of ['rider','restaurant','customer']) {

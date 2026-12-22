@@ -2,14 +2,25 @@ import {check, coords, int, str, sql, one, valid, uid, NOW} from './common.js';
 import {allow} from './auth.js';
 
 export function money(value) {
-  const cents=Math.round(value*100);
-  valid(typeof value==='number' && Math.abs(value*100-cents)<0.00001,'Use a numeric amount with at most two decimals');
-  return int(cents,1,1000000000,'amount');
+  valid(Number.isFinite(value),'Use a numeric amount');
+  const minor=int(Math.round(value*100),1,1000000000,'amount');
+  valid(minor/100===value,'Use at most two decimal places');
+  return minor;
 }
-function canonical(x) {
-  if (Array.isArray(x)) return x.map(canonical);
-  if (x && typeof x==='object') return Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])]));
+function canonical(x,depth=0) {
+  valid(depth<=64,'Order data nested too deeply');
+  valid(typeof x!=='number' || Number.isFinite(x),'Invalid number');
+  if (Array.isArray(x)) return x.map(v=>canonical(v,depth+1));
+  if (x && typeof x==='object') return Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k],depth+1)]));
   return x;
+}
+// Accept existing aliases, but never silently discard null or conflicting values.
+function field(obj,name,alias,fallback) {
+  if(Object.hasOwn(obj,name)) {
+    valid(!Object.hasOwn(obj,alias) || obj[name]===obj[alias],'Conflicting '+name);
+    return obj[name];
+  }
+  return Object.hasOwn(obj,alias)?obj[alias]:fallback;
 }
 export function orderJson(o) {
   return {id:o.id,status:o.status,total:o.total/100,paid:!!o.payment_id,
@@ -27,24 +38,28 @@ export async function createOrder(db,a,body,key) {
   str(key,'Idempotency-Key');
   valid(!('customer_id' in body) || body.customer_id===a.sub,'Customer must match token');
   const restaurant=str(body.restaurant_id,'restaurant_id');
-  const items=body.items??[];
+  const items=body.items===undefined?[]:body.items;
   valid(Array.isArray(items) && items.length<=100 && (!('items' in body) || items.length>0),'Provide 1 to 100 items');
   let sum=0, allPriced=items.length>0;
   for(const item of items) {
     valid(item && typeof item==='object' && !Array.isArray(item),'Invalid item');
     str(item.name??item.item_id??item.id??item.menu_item_id??item.sku,'item name or id');
-    const qty=int(item.quantity??item.qty??1,1,1000,'quantity');
-    const price=item.price??item.unit_price;
+    const qty=int(field(item,'quantity','qty',1),1,1000,'quantity');
+    const price=field(item,'price','unit_price');
     if(price===undefined) allPriced=false;
     else sum+=money(price)*qty;
   }
-  const amount=body.total??body.amount;
+  const amount=field(body,'total','amount');
   valid(amount!==undefined || allPriced,'Provide total or priced items');
   const total=amount===undefined?int(sum,1,1000000000,'total'):money(amount);
-  valid(!allPriced || sum===total,'Total does not match items');
-  const destination=body.delivery_location??body.delivery_address??body.dropoff??body.customer_location??body.delivery;
-  const p=destination ? coords(destination) : null;
-  if (destination!==undefined) valid(!!p,'Invalid destination');
+  valid(allPriced ? sum===total : sum<=total,'Total does not match items');
+  let p=null;
+  for(const key of ['delivery_location','delivery_address','dropoff','customer_location','delivery']) {
+    if(!Object.hasOwn(body,key)) continue;
+    const point=coords(body[key]);
+    valid(!p || (p.lat===point.lat && p.lng===point.lng),'Conflicting destinations');
+    p=point;
+  }
   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical(body))));
   const fingerprint=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
   const id=uid();
@@ -68,9 +83,12 @@ export async function pay(db,b) {
   valid(b.type==='payment.succeeded','Unsupported payment event');
   const order=str(b.data?.order_id,'order_id');
   const amount=money(b.data?.amount);
-  // payment_id doubles as a durable, unique receipt. Never overwrite an earlier payment.
-  const paid=await one(db,`UPDATE OR IGNORE orders SET payment_id=?,updated_ms=${NOW}
-    WHERE id=? AND total=? AND status='PLACED' AND payment_id IS NULL RETURNING *`,event,order,amount);
+  // Check status at write time. A cancellation that won the race stays terminal.
+  // The unique payment_id and the NULL guard cover both replay and double payment.
+  const paid=await one(db,`UPDATE OR IGNORE orders SET payment_id=?,updated_ms=${NOW},
+      late_payment_ms=CASE WHEN status='CANCELLED' THEN ${NOW} END
+    WHERE id=? AND total=? AND status IN ('PLACED','CANCELLED') AND payment_id IS NULL RETURNING *`,
+    event,order,amount);
   if (!paid) {
     const current=await one(db,'SELECT total FROM orders WHERE id=?',order);
     check(current,404,'NOT_FOUND','Unknown order');

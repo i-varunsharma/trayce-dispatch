@@ -27,7 +27,7 @@ const server=http.createServer(async(req,res)=>{
     const r=new Request('http://localhost'+req.url,{method:req.method,headers:req.headers,
       body:['GET','HEAD'].includes(req.method)?undefined:Readable.toWeb(req),
       duplex:'half',signal:abort.signal});
-    const result=await app.fetch(r,env,null);
+    const result=await app.fetch(r,{...env,peerAddress:req.socket.remoteAddress},null);
     res.writeHead(result.status,Object.fromEntries(result.headers));
     if(!result.body) return res.end();
     const stream=Readable.fromWeb(result.body);
