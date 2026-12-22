@@ -1,16 +1,48 @@
 import {sql, one, rows, check, uid, NOW, delay} from './common.js';
 import {orderJson} from './orders.js';
 
+const offlineCutoff=`${NOW}-60000`;
 const activeLoad=`(SELECT count(*) FROM orders busy
   WHERE busy.rider_id=r.id AND busy.status IN ('READY','PICKED_UP'))`;
 const held=`(SELECT count(*) FROM offers h WHERE h.rider_id=r.id
   AND h.state='PENDING' AND h.expires_ms>${NOW})`;
 const distance2='((r.x-s.x)*(r.x-s.x)+(r.y-s.y)*(r.y-s.y)+(r.z-s.z)*(r.z-s.z))';
 
+// live_orders restricts the search to READY. Picked-up orders stay with their
+// rider and surface as LOCATION_STALE in the existing admin delays view.
+async function recoverOffline(db,limit) {
+  const stale=await rows(db,`SELECT o.id,coalesce(o.accepted_offer,p.id) AS offer_id
+    FROM orders o
+    LEFT JOIN offers p ON p.order_id=o.id AND p.state='PENDING' AND p.expires_ms>${NOW}
+    JOIN actors r ON r.id=coalesce(o.rider_id,p.rider_id)
+    WHERE o.status='READY' AND r.seen_ms<=${offlineCutoff} LIMIT ?`,limit);
+  if(!stale.length) return;
+  const tasks=[];
+  for(const {id,offer_id} of stale) {
+    // Discovery can race a ping, pickup, cancellation or another worker.
+    // Recheck the exact offer, owner and clock under the batch write lock.
+    tasks.push(
+      sql(db,`UPDATE offers SET state='CANCELLED'
+        WHERE id=? AND order_id=?
+          AND EXISTS (SELECT 1 FROM actors r WHERE r.id=offers.rider_id AND r.seen_ms<=${offlineCutoff})
+          AND EXISTS (SELECT 1 FROM orders o WHERE o.id=offers.order_id AND o.status='READY'
+            AND ((offers.state='PENDING' AND o.rider_id IS NULL)
+              OR (offers.state='ACCEPTED' AND o.accepted_offer=offers.id AND o.rider_id=offers.rider_id)))`,
+        offer_id,id),
+      // SQLite changes() refers to the immediately preceding UPDATE on this
+      // connection. Only its winner requeues, after freeing one_winner.
+      sql(db,`UPDATE orders SET rider_id=NULL,accepted_offer=NULL,due_ms=${NOW},updated_ms=${NOW}
+        WHERE id=? AND changes()=1`,id)
+    );
+  }
+  await db.batch(tasks);
+}
+
 // Jobs live in the partial index on due_ms. Two consumers may read the same job.
 // The write transaction below checks due_ms again, so a stale read cannot issue a second offer.
 export async function drain(env, batchSize=12) {
   const db=env.DB;
+  await recoverOffline(db,batchSize);
   const due=await rows(db,`SELECT id FROM orders WHERE due_ms<=${NOW} ORDER BY due_ms,id LIMIT ?`,batchSize);
   if (!due.length) return 0;
   const normal=Number(env.RADIUS_M||5000);
@@ -29,7 +61,7 @@ export async function drain(env, batchSize=12) {
         FROM orders o JOIN actors s ON s.id=o.restaurant_id
         JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
         WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms<=${NOW}
-          AND r.seen_ms>${NOW}-60000 AND ${distance2}<=?
+          AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?
           AND ${activeLoad}+${held}<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING')
         ORDER BY coalesce((SELECT max(prev.created_ms) FROM offers prev
@@ -57,7 +89,7 @@ export async function accept(db,rider,offer) {
     sql(db,`UPDATE orders SET rider_id=?,accepted_offer=?,due_ms=NULL,updated_ms=${NOW}
       WHERE id=(SELECT p.order_id FROM offers p JOIN actors r ON r.id=p.rider_id
         WHERE p.id=? AND p.rider_id=? AND p.state='PENDING'
-          AND p.expires_ms>${NOW} AND r.seen_ms>${NOW}-60000 AND ${activeLoad}<r.capacity)
+          AND p.expires_ms>${NOW} AND r.seen_ms>${offlineCutoff} AND ${activeLoad}<r.capacity)
         AND status='READY' AND rider_id IS NULL RETURNING *`,rider,offer,offer,rider),
     sql(db,`UPDATE offers SET state='ACCEPTED' WHERE id=? AND state='PENDING'
       AND EXISTS(SELECT 1 FROM orders WHERE accepted_offer=? AND rider_id=?)`,offer,offer,rider)
