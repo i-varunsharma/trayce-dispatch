@@ -44,7 +44,7 @@ async function route(req,env,ctx) {
   }
   if(post && path==='/api/support/ask') {
     limit('support:'+a.sub,30);
-    return response(await ask(db,a,await json()));
+    return response(await ask(db,a,await json(),env));
   }
   if(get && path==='/api/admin/delays') return response(await ops(db,a));
   const order=/^\/api\/orders\/([^/]+)(?:\/(status|track))?$/.exec(path);

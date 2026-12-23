@@ -1,23 +1,30 @@
+import {owner} from './orders.js';
 import {trackingRow,snapshotFromRow} from './tracking.js';
 import {classifyDelay,delayColumns} from './delays.js';
-import {rows, str, NOW} from './common.js';
+import {selectTool} from './gemini.js';
+import {HttpError,one,rows, str, NOW} from './common.js';
 import {allow} from './auth.js';
 
 // The local intent classifier changes wording only. Order facts come from SQLite.
 const corpus={
   location:['where is my order','where is the rider','track order location','when will food arrive',
-    'how long until delivery','order status eta','mera order kahan hai','kab aayega'],
+    'how long until delivery','order status eta','mera order kahan hai','kab aayega','khana kaha hai','मेरा ऑर्डर कहाँ है','खाना कब आएगा','राइडर कहां है'],
   delay:['why is it late','why is my order taking so long','where is the delay',
-    'why is my food delayed','what is the reason for delay','late kyu hai','der kyun ho rahi hai']
+    'why is my food delayed','what is the reason for delay','late kyu hai','der kyun ho rahi hai','इतनी देर क्यों हो रही है','ऑर्डर लेट क्यों है'],
+  history:['history timeline events','what happened so far','ab tak kya hua','इतिहास अब तक क्या हुआ']
 };
-const words=s=>(s.toLowerCase().match(/[a-z]+/g)||[]).filter(w=>!['the','is','my','it','a','for','hai'].includes(w));
-const samples=Object.entries(corpus).map(([label,phrases])=>[label,words(phrases.join(' '))]);
+const words=s=>(s.toLowerCase().match(/[\p{L}\p{M}]+/gu)||[]).filter(w=>!['the','is','my','it','a','for','hai'].includes(w));
+const samples=Object.entries(corpus).map(([label,phrases])=>{
+  const tokens=words(phrases.join(' ')),counts=new Map();
+  for(const word of tokens) counts.set(word,(counts.get(word)??0)+1);
+  return [label,tokens,counts];
+});
 const vocab=new Set(samples.flatMap(([,w])=>w));
 function classify(question) {
   const tokens=words(question).filter(t=>vocab.has(t));
   if (!tokens.length) return 'unknown';
-  const scores=samples.map(([label,training])=>[label,tokens.reduce((total,t)=>
-    total+Math.log((1+training.filter(x=>x===t).length)/(training.length+vocab.size)),0)]);
+  const scores=samples.map(([label,training,counts])=>[label,tokens.reduce((total,t)=>
+    total+Math.log((1+(counts.get(t)??0))/(training.length+vocab.size)),0)]);
   return scores.sort((a,b)=>b[1]-a[1])[0][0];
 }
 const explanations={
@@ -47,33 +54,66 @@ function explainDelay(d) {
     : 'This stage is within its operational threshold.';
   return ready+offers+duration+' '+assessment+' No delivery deadline is on file.';
 }
-export async function ask(db,a,b) {
+const intents={get_order:'location',get_tracking:'location',get_delay_evidence:'delay',get_order_history:'history'};
+export async function ask(db,a,b,env={}) {
   allow(a,'customer','admin');
   const id=str(b.order_id,'order_id'), question=str(b.question??b.message,'question',512);
-  const intent=classify(question);
-  const calls=[];
-  const tools={
-    get_order:()=>trackingRow(db,a,id,true),
-    get_tracking:o=>{
-      const snap=snapshotFromRow(o);
-      return {eta_seconds:snap.eta_seconds,location:snap.rider_location};
-    },
-    classify_delay:o=>classifyDelay(o)
-  };
-  async function call(name,input) {
-    calls.push(name);
-    return tools[name](input);
+  try {
+    // Check ownership before any network call. Release the read snapshot while waiting.
+    if(env.GEMINI_API_KEY) owner(a,await one(db,'SELECT customer_id FROM orders WHERE id=?',id));
+    const selected=await selectTool(env,question);
+    const intent=selected?intents[selected]:classify(question);
+    const calls=[];
+    // Every response includes verified status, tracking and delay fields for API compatibility.
+    // The chosen tool determines which evidence is explained, with optional history.
+    const tools={
+      get_order:()=>trackingRow(db,a,id,true,intent==='history'),
+      get_tracking:o=>{
+        const snap=snapshotFromRow(o);
+        return {eta_seconds:snap.eta_seconds,location:snap.rider_location};
+      },
+      get_delay_evidence:o=>classifyDelay(o),
+      get_order_history:o=>JSON.parse(o.recent_events)
+    };
+    async function run(name,input) {
+      const result=await tools[name](input);
+      calls.push(name);
+      return result;
+    }
+    const o=await run('get_order');
+    const requested=selected??({history:'get_order_history',location:'get_tracking',delay:'get_delay_evidence'}[intent]??'get_order');
+    const result=requested==='get_order'?o:await run(requested,o);
+    const tracking=requested==='get_tracking'?result:await run('get_tracking',o);
+    const assessment=requested==='get_delay_evidence'?result:await run('get_delay_evidence',o);
+    const history=requested==='get_order_history'?result:null;
+    const loc=tracking.location;
+    const position=loc?.online?` Last rider ping at ${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}.`:'';
+    const eta=tracking.eta_seconds>0 ? ' Estimated arrival in '+Math.ceil(tracking.eta_seconds/60)+' min.'
+      : tracking.eta_seconds===null && assessment.stage!=='CLOSED'?' ETA unavailable.':'';
+    const detail=intent==='delay'?explainDelay(assessment)
+      : history?history.length?' Recent events, newest first: '+history.join(', ')+'.':' No events recorded.'
+      : intent==='unknown'?' I can answer order status and delay questions.':'';
+    let answer=`Order ${o.id} is ${o.status}. ${explanations[assessment.delay_reason]}${position}${eta}${detail}`;
+    if(/[ऀ-ॿ]/u.test(question) || /\b(mera|kab|kyu|kyun|kahan|kaha|hai|der|khana)\b/i.test(question)) {
+      const hi=/[ऀ-ॿ]/u.test(question);
+      const say=(h,z)=>hi?h:z;
+      answer=say('ऑर्डर की स्थिति','Order ka status')+' '+o.status+'. '+assessment.stage+'.';
+      if(loc?.online) answer+=position;
+      if(assessment.stage!=='CLOSED') answer+=tracking.eta_seconds===null?say(' अनुमान उपलब्ध नहीं है।',' ETA abhi pata nahi hai.')
+        :say(' अनुमानित मिनट ',' Estimated minutes ')+Math.ceil(tracking.eta_seconds/60)+'.';
+      if(intent==='delay' && assessment.stage!=='CLOSED') {
+        answer+=' '+assessment.delay_category+'.';
+        if(assessment.stage_age_seconds!==null) answer+=say(' इस चरण में ',' Is stage mein ')+durationText(assessment.stage_age_seconds)+'.';
+        answer+=say(' असली कारण की पुष्टि नहीं हुई है।',' Asli wajah confirm nahi hui hai.');
+      }
+      if(history) answer+=detail;
+    }
+    return {order_id:id,intent,status:o.status,...assessment,tool_calls:calls,...tracking,
+      source:selected?'gemini':'local',answer};
+  } catch(err) {
+    if(err instanceof HttpError) throw err;
+    throw new HttpError(503,'SUPPORT_UNAVAILABLE','Order evidence is unavailable');
   }
-  const o=await call('get_order');
-  const tracking=await call('get_tracking',o);
-  const assessment=await call('classify_delay',o);
-  const loc=tracking.location;
-  const position=loc?.online?` Last rider ping at ${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}.`:'';
-  const eta=tracking.eta_seconds>0 ? ' Estimated arrival in '+Math.ceil(tracking.eta_seconds/60)+' min.' : '';
-  const caveat=intent==='delay'?explainDelay(assessment):'';
-  const help=intent==='unknown'?' I can answer order status and delay questions.':'';
-  return {order_id:id,intent,status:o.status,...assessment,tool_calls:calls,...tracking,
-    answer:`Order ${o.id} is ${o.status}. ${explanations[assessment.delay_reason]}${position}${eta}${caveat}${help}`};
 }
 export async function ops(db,a) {
   allow(a,'admin');

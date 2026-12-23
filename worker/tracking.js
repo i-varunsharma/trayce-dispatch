@@ -3,9 +3,11 @@ import {owner,orderJson} from './orders.js';
 import {delayColumns} from './delays.js';
 
 export function terminal(o) { return ['DELIVERED','CANCELLED'].includes(o.status); }
-export async function trackingRow(db,a,id,withDelays=false) {
+export async function trackingRow(db,a,id,withDelays=false,history=false) {
+  const events=history?`, (SELECT json_group_array(event_type) FROM
+    (SELECT event_type FROM order_events WHERE order_id=o.id ORDER BY occurred_ms DESC,id DESC LIMIT 6)) AS recent_events`:'';
   return owner(a,await one(db,`SELECT o.*,s.lat AS shop_lat,s.lng AS shop_lng,
-    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms${withDelays?', '+delayColumns:''}
+    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms${withDelays?', '+delayColumns:''}${events}
     FROM orders o JOIN actors s ON s.id=o.restaurant_id
     LEFT JOIN actors r ON r.id=o.rider_id WHERE o.id=?`,id));
 }

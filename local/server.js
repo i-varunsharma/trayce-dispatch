@@ -4,10 +4,10 @@ import {Readable} from 'node:stream';
 import {connect} from './db.js';
 import app from '../worker/index.js';
 
-const {JWT_SECRET,WEBHOOK_SECRET,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
+const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
 if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
 const file=process.env.DB_FILE || 'data/trayce.sqlite';
-const env={JWT_SECRET,WEBHOOK_SECRET,EVAL_ENABLED,DB:connect(file,true)};
+const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,DB:connect(file,true)};
 let closing=false;
 const workers=new Set();
 // A hint after commit shortens idle latency. The queue survives a missed hint.
