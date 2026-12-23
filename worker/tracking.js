@@ -1,12 +1,18 @@
-import {one, meters, delay, NOW} from './common.js';
+import {one, meters, delay, NOW, travelSeconds} from './common.js';
 import {owner,orderJson} from './orders.js';
+import {delayColumns} from './delays.js';
 
 export function terminal(o) { return ['DELIVERED','CANCELLED'].includes(o.status); }
-export async function snapshot(db,a,id) {
-  const o=owner(a,await one(db,`SELECT o.*,s.lat AS shop_lat,s.lng AS shop_lng,
-    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms
+export async function trackingRow(db,a,id,withDelays=false) {
+  return owner(a,await one(db,`SELECT o.*,s.lat AS shop_lat,s.lng AS shop_lng,
+    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms${withDelays?', '+delayColumns:''}
     FROM orders o JOIN actors s ON s.id=o.restaurant_id
     LEFT JOIN actors r ON r.id=o.rider_id WHERE o.id=?`,id));
+}
+export async function snapshot(db,a,id) {
+  return snapshotFromRow(await trackingRow(db,a,id));
+}
+export function snapshotFromRow(o) {
   const rider=o.rider_id && !terminal(o) ? {lat:o.rider_lat,lng:o.rider_lng,seen_ms:o.seen_ms,
     online:o.seen_ms>o.now_ms-60000} : null;
   const shop={lat:o.shop_lat,lng:o.shop_lng};
@@ -14,7 +20,7 @@ export async function snapshot(db,a,id) {
   if(o.status==='DELIVERED') seconds=0;
   if(rider?.online) {
     const distance=o.status==='PICKED_UP'?meters(rider,o):meters(rider,shop)+meters(shop,o);
-    seconds=Math.ceil(distance*1.25/5.56)+(o.status==='READY'?120:0);
+    seconds=travelSeconds(distance)+(o.status==='READY'?120:0);
   }
   return {...orderJson(o),rider_location:rider,eta_seconds:seconds,
     eta:seconds===null?null:new Date(o.now_ms+seconds*1000).toISOString()};

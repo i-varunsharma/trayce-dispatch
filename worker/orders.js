@@ -1,4 +1,4 @@
-import {check, coords, int, str, sql, one, valid, uid, NOW} from './common.js';
+import {check, coords, int, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
 import {allow} from './auth.js';
 
 export function money(value) {
@@ -85,10 +85,12 @@ export async function pay(db,b) {
   const amount=money(b.data?.amount);
   // Check status at write time. A cancellation that won the race stays terminal.
   // The unique payment_id and the NULL guard cover both replay and double payment.
-  const paid=await one(db,`UPDATE OR IGNORE orders SET payment_id=?,updated_ms=${NOW},
+  // Narrow the conflict check to replay. OR IGNORE can also suppress a history constraint.
+  const paid=await one(db,`UPDATE orders SET payment_id=?,updated_ms=${NOW},
       late_payment_ms=CASE WHEN status='CANCELLED' THEN ${NOW} END
-    WHERE id=? AND total=? AND status IN ('PLACED','CANCELLED') AND payment_id IS NULL RETURNING *`,
-    event,order,amount);
+    WHERE id=? AND total=? AND status IN ('PLACED','CANCELLED') AND payment_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM orders WHERE payment_id=?) RETURNING *`,
+    event,order,amount,event);
   if (!paid) {
     const current=await one(db,'SELECT total FROM orders WHERE id=?',order);
     check(current,404,'NOT_FOUND','Unknown order');
@@ -105,7 +107,11 @@ export async function changeStatus(db,a,id,b) {
   const target=str(b.status,'status');
   const cancel=target==='CANCELLED';
   valid(cancel || Object.hasOwn(transitions,target),'Unknown target status');
-  const before=owner(a,await one(db,'SELECT * FROM orders WHERE id=?',id));
+  const pickup=target==='PICKED_UP';
+  const before=owner(a,await one(db,pickup
+    ? `SELECT o.*,r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms FROM orders o
+       LEFT JOIN actors r ON r.id=o.rider_id WHERE o.id=?`
+    : 'SELECT * FROM orders WHERE id=?',id));
   if(cancel) allow(a,'customer','restaurant','admin');
   else allow(a,transitions[target][1],'admin');
   const from=cancel ? (a.role==='customer'?['PLACED','ACCEPTED']:['PLACED','ACCEPTED','READY'])
@@ -113,13 +119,16 @@ export async function changeStatus(db,a,id,b) {
   check(from.includes(before.status),409,'INVALID_TRANSITION','Illegal transition from '+before.status);
   check(cancel || before.payment_id,409,'PAYMENT_REQUIRED','Confirm payment before accepting');
   const ready=target==='READY';
+  const estimate=pickup && before.rider_id
+    ? travelSeconds(meters({lat:before.rider_lat,lng:before.rider_lng},before)) : null;
   // Setting due_ms and READY is one write. A process crash cannot lose a committed job.
   const changes=[sql(db,`UPDATE orders SET status=?,updated_ms=${NOW},
     ready_ms=CASE WHEN ?=1 THEN ${NOW} ELSE ready_ms END,
+    pickup_estimate_seconds=CASE WHEN ?>${NOW}-60000 THEN ? ELSE pickup_estimate_seconds END,
     due_ms=CASE WHEN ?=1 THEN ${NOW} ELSE NULL END
-    WHERE id=? AND status=? AND (?!='PICKED_UP' OR rider_id IS NOT NULL)
+    WHERE id=? AND status=? AND (?!='PICKED_UP' OR (rider_id IS NOT NULL AND accepted_offer IS ?))
       AND (?='admin' OR ?!='rider' OR rider_id=?) RETURNING *`,
-    target,+ready,+ready,id,before.status,target,a.role,a.role,a.sub)];
+    target,+ready,before.seen_ms??null,estimate,+ready,id,before.status,target,before.accepted_offer,a.role,a.role,a.sub)];
   if(cancel) changes.push(sql(db,`UPDATE offers SET state='CANCELLED' WHERE order_id=? AND state='PENDING'
     AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='CANCELLED')`,id,id));
   const [out]=await db.batch(changes);

@@ -8,6 +8,15 @@ const samplePoint={lat:28.6139,lng:77.209};
 const actorSchema=object({id:string,token:string});
 const receipt=object({id:string,status:string,total:money,paid:{type:'boolean'},rider_id:{type:'string',nullable:true},
   restaurant_id:string,customer_id:string,delivery_location:point,eta_seconds:{type:'integer',nullable:true},rider_location:{...point,nullable:true}},['id','status','total']);
+const duration={...integer,minimum:0,nullable:true};
+const delayFields={
+  stage:string,delay_reason:string,order_age_seconds:duration,stage_age_seconds:duration,
+  food_ready_seconds:{...duration,description:'Time from READY until pickup, cancellation or now.'},
+  assignment_wait_seconds:{...duration,description:'Current search only, starting at readiness or the last assignment revocation.'},
+  last_ping_age_seconds:duration,expired_offers:integer,threshold_seconds:duration,
+  is_delayed:{type:'boolean',nullable:true,description:'Operational threshold reached. Null if timing is unknown.'},
+  delay_category:string,verified_root_cause:{...string,nullable:true}
+};
 const paths={};
 const errorContent={'application/json':{schema:object({error:object({code:string,message:string})})}};
 const errors={400:'Malformed JSON or invalid input',401:'Missing or invalid credentials',
@@ -49,9 +58,11 @@ operation('get','/api/riders/{id}/offers','List live offers','Rider. Each offer 
 operation('post','/api/riders/{id}/offers/{offerId}/accept','Accept offer','Rider. Send an empty body or a JSON object. Expired, full, offline and duplicate accepts return 409.',receipt,{errors:[409]});
 operation('get','/api/orders/{id}','Get order','Order participants or admin. ETA in seconds and ISO time. Null if unknown.',receipt);
 operation('get','/api/orders/{id}/track','Live tracking','Customer or admin. SSE event order contains the current JSON snapshot. Reconnect for latest state.',string,{sse:true});
-operation('post','/api/support/ask','Order support','Customer or admin. Looks up the order, location and recorded delay stage.',object({answer:string,status:string,delay_reason:string,tool_calls:array(string)}),
+operation('post','/api/support/ask','Order support','Customer or admin. Returns verified order facts and operational timing. A threshold is not a promised delivery deadline.',
+  object({answer:string,status:string,tool_calls:array(string),...delayFields},['answer','status','delay_reason','tool_calls']),
   {body:object({order_id:string,question:string}),example:{order_id:'ORDER_ID',question:'Why is my order late?'}});
-operation('get','/api/admin/delays','Review open orders','Admin. Oldest updates first, up to 200 records.',object({orders:array(object({id:string,status:string,delay_reason:string,age_seconds:integer}))}));
+operation('get','/api/admin/delays','Review open orders','Admin. Oldest updates first, up to 200 records. age_seconds measures time since the last update.',
+  object({orders:array(object({id:string,status:string,age_seconds:integer,...delayFields},['id','status','delay_reason','age_seconds']))}));
 operation('get','/health','Readiness','Database availability and pending dispatch count.',object({ok:{type:'boolean'},queued:integer}),{public:true});
 export const spec={openapi:'3.0.3',info:{title:'Trayce',version:'1.0.0',description:'Dispatch and live tracking API. Evaluation sandbox for synthetic data only.'},
   paths,components:{securitySchemes:{bearerAuth:{type:'http',scheme:'bearer',bearerFormat:'JWT'}}}};

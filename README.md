@@ -71,8 +71,45 @@ curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" "http://127.0.0.1:3000/api/or
 - worker/dispatch.js selects a nearby online rider. Pending offers reserve capacity. A unique index prevents two live offers on an order. The acceptance transaction checks the database clock, current offer, rider freshness, order status and remaining capacity before assignment. Competing operations serialize under SQLite's write lock. Expired offers rotate to an untried rider first.
 - worker/actors.js replaces one location per rider. A latitude index narrows candidates and a 3D unit-sphere distance ranks them. Pings older than or equal to 60 seconds are excluded. The default radius is 5 km. Local setup allows up to 8 km for batches of at least ten due jobs.
 - worker/tracking.js streams snapshots over SSE and checks for changes every 750 ms. ETA uses straight-line distances, a road-distance multiplier and assumed speed. It includes a pickup allowance and becomes unknown if the rider is stale. It does not use live traffic.
-- worker/support.js uses a small local naive Bayes intent classifier and functions that retrieve the authorized order, tracking data and delay category. Responses use templates. A category indicates the recorded stage, never an unverified cause. There is no hosted LLM or API bill for this feature.
+- worker/support.js uses a small local naive Bayes intent classifier and functions that retrieve the authorized order, tracking data and delay evidence. Responses use templates. There is no hosted LLM or API bill for this feature.
 - This version uses a single persistent SQLite database with WAL, a local worker pool and per-process rate limits. It assumes a single host. A multi-host deployment would need coordinated storage, capacity checks, a shared limiter and push-based fan-out. The load test does not prove production scale.
+
+## Order history and delay evidence
+
+On startup the local server applies pending SQL migrations. Migration 0003 adds order_events and a nullable pickup estimate. SQLite triggers record the event inside the original write. Events retain rider and offer IDs when applicable. A failed transaction rolls back the changes and events together. Existing orders gain history from their next transition onwards. There is no backfill or public timeline endpoint.
+
+For an internal audit, bind one authorized order ID to the following query. Use the event ID to break millisecond ties.
+
+```sql
+SELECT event_type, occurred_ms, rider_id, offer_id
+FROM order_events WHERE order_id = ? ORDER BY occurred_ms, id;
+```
+
+`POST /api/support/ask` and each row of `GET /api/admin/delays` share the same rules. Existing `delay_reason` values remain available and admin `age_seconds` still measures time since the last order update. New fields use whole seconds. Missing or inapplicable durations are null.
+
+| Field | Meaning |
+| --- | --- |
+| stage, stage_age_seconds | Current operational step and time since it began, including time since closure for a closed order |
+| order_age_seconds | Time since order creation |
+| food_ready_seconds | Time from food readiness until pickup, cancellation or now, including all assignment attempts |
+| assignment_wait_seconds | Current unassigned READY wait since FOOD_READY or the last RIDER_ASSIGNMENT_REVOKED. Pending offer expiry or withdrawal never resets it |
+| last_ping_age_seconds | Age of the active assigned rider's latest recorded location |
+| expired_offers | Count of offers the worker marked EXPIRED for this order |
+| is_delayed, delay_category, threshold_seconds | Current operational assessment and its threshold. UNKNOWN has a null assessment. CLOSED has no active delay |
+| verified_root_cause | Null until independent evidence of a cause exists |
+
+The operational defaults below are configurable with positive whole seconds in the server environment. Restart for changes. Invalid settings fail startup. Reaching the exact threshold counts as delayed.
+
+| Setting | Default | Measurement and category |
+| --- | ---: | --- |
+| DELAY_PAYMENT_SECONDS | 120 | Creation until payment, PAYMENT_DELAY |
+| DELAY_RESTAURANT_SECONDS | 180 | Confirmed payment until acceptance, RESTAURANT_ACCEPTANCE_DELAY |
+| DELAY_PREPARATION_SECONDS | 1200 | Acceptance until READY, PREPARATION_DELAY |
+| DELAY_DISPATCH_SECONDS | 180 | Current assignment search, DISPATCH_DELAY |
+| DELAY_PICKUP_SECONDS | 420 | Current assignment until pickup, PICKUP_DELAY |
+| DELAY_TRANSIT_BUFFER_SECONDS | 300 | Time in transit compared with the estimate saved at pickup plus this buffer, IN_TRANSIT_DELAY |
+
+ON_TRACK applies to the current step only. For example, after 15 minutes of food readiness a new 10-second search can still be within its threshold. A missing search start on a legacy order stays unknown even when ready_ms exists. A fresh rider location at pickup supplies the initial transit estimate. Later pings change the live ETA only. There is no guaranteed arrival time. A rider silent for at least 60 seconds takes priority as LOCATION_STALE, an operational alert that does not establish the cause of any delay. The 60-second rule and 30-second offer lifetime are fixed.
 
 ## Tests and simulation
 

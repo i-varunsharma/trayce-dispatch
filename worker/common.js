@@ -32,6 +32,8 @@ export function meters(a,b) {
   const u=xyz(a), v=xyz(b);
   return 12742000*Math.asin(Math.min(1,Math.hypot(...u.map((x,i)=>x-v[i]))/2));
 }
+// Same distance adjustment and speed for the live ETA and the pickup baseline.
+export const travelSeconds=distance=>Math.ceil(distance*1.25/5.56);
 export function response(body,status=200,headers={}) {
   return Response.json(body,{status,headers:{'cache-control':'no-store',...headers}});
 }
