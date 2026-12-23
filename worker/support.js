@@ -119,8 +119,8 @@ export async function ops(db,a) {
   allow(a,'admin');
   const orders=await rows(db,`SELECT o.id,o.status,o.payment_id,o.rider_id,o.updated_ms,r.seen_ms,
     o.created_ms,o.ready_ms,o.pickup_estimate_seconds,${delayColumns},
-    ${NOW} AS now_ms FROM orders o LEFT JOIN actors r ON r.id=o.rider_id
-    WHERE o.status IN ('PLACED','ACCEPTED','READY','PICKED_UP') ORDER BY o.updated_ms LIMIT 200`);
+    ${NOW} AS now_ms FROM orders o INDEXED BY open_by_update LEFT JOIN actors r ON r.id=o.rider_id
+    WHERE o.status IN ('PLACED','ACCEPTED','READY','PICKED_UP') ORDER BY o.updated_ms,o.id LIMIT 200`);
   return {orders:orders.map(o=>({id:o.id,status:o.status,age_seconds:Math.floor((o.now_ms-o.updated_ms)/1000),
     ...classifyDelay(o)}))};
 }

@@ -54,18 +54,24 @@ function spawn() {
 for(let i=0;i<workerCount;i++) spawn();
 const server=http.createServer(async(req,res)=>{
   const abort=new AbortController();
-  res.on('close',()=>abort.abort());
+  res.once('close',()=>{ if(!res.writableFinished) abort.abort(); });
   try {
     const r=new Request('http://localhost'+req.url,{method:req.method,headers:req.headers,
       body:['GET','HEAD'].includes(req.method)?undefined:Readable.toWeb(req),
       duplex:'half',signal:abort.signal});
     const result=await app.fetch(r,{...env,peerAddress:req.socket.remoteAddress},null);
-    if(result.headers.get('content-type')?.startsWith('text/event-stream')) {
+    const streaming=result.headers.get('content-type')?.startsWith('text/event-stream');
+    if(res.destroyed) {
+      await result.body?.cancel();
+      return;
+    }
+    if(streaming) {
       streams.add(res);
       res.once('close',()=>streams.delete(res));
     }
     res.writeHead(result.status,Object.fromEntries(result.headers));
     if(!result.body) return res.end();
+    if(!streaming) return res.end(new Uint8Array(await result.arrayBuffer()));
     const stream=Readable.fromWeb(result.body);
     res.on('close',()=>stream.destroy());
     stream.on('error',()=>res.destroy());

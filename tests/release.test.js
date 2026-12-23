@@ -179,3 +179,46 @@ test('acceptance at the exact offer deadline is rejected and the next eligible r
   await drain({DB});
   assert.equal((await c.offers(next))[0].order_id,p.order_id);
 });
+
+test('route tie-break pairs close drops, releases cancellation and never overrides a nearer rider',async t=>{
+  const c=await setup(t,{QUEUE_WORKERS:'0'});
+  const {riders,restaurants:[s],customers:[a]}=await c.actors(2);
+  const [idle,paired]=riders.sort((x,y)=>x.id<y.id?-1:1);
+  await c.ping(idle,{...near,lat:near.lat+.01});
+  await c.ping(paired,near);
+  async function issue(r,delivery_location) {
+    const o=await c.create(a,s,undefined,{delivery_location});
+    await c.pay(o);
+    await c.set(o.id,s,'ACCEPTED');
+    await c.set(o.id,s,'READY');
+    await drain({DB:c.db});
+    const [offer]=await c.offers(r);
+    assert.equal(offer?.order_id,o.id);
+    await c.accept(r,offer);
+    return o.id;
+  }
+  const first=await issue(paired,near);
+  await c.ping(idle,near);
+  const compatible=await issue(paired,{...near,lat:near.lat+.002});
+  await c.set(compatible,s,'CANCELLED');
+  const far=await issue(idle,{...near,lat:near.lat+.02});
+  await c.set(far,s,'CANCELLED');
+  await c.ping(paired,{...near,lat:near.lat+.001});
+  const closer=await issue(idle,near);
+  for(const [id,r] of [[first,paired],[closer,idle]]) {
+    await c.set(id,r,'PICKED_UP');
+    await c.set(id,r,'DELIVERED');
+  }
+});
+
+test('normal radius includes the inner edge and excludes the outer edge',async t=>{
+  const c=await setup(t,{QUEUE_WORKERS:'0'});
+  const {riders:[r],restaurants:[s],customers:[a]}=await c.actors(1,1,1,1,{lat:0,lng:0});
+  const o=await c.ready(a,s);
+  for(const metres of [5000.01,4999.99]) {
+    await c.ping(r,{lat:0,lng:metres/6371000*180/Math.PI});
+    c.db.prepare('UPDATE orders SET due_ms=0 WHERE id=?').bind(o.id).all();
+    await drain({DB:c.db});
+    assert.equal((await c.offers(r)).length,metres<5000?1:0);
+  }
+});

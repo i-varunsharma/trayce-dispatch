@@ -11,8 +11,14 @@ function decode(s) {
   return a;
 }
 const jwtHeader=encode({alg:'HS256',typ:'JWT'});
+// Only server-configured signing keys enter this cache.
+const keys=new Map();
 function key(secret) {
-  return crypto.subtle.importKey('raw',utf8.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+  if(keys.has(secret)) return keys.get(secret);
+  if(keys.size>=2) keys.clear();
+  const imported=crypto.subtle.importKey('raw',utf8.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+  keys.set(secret,imported);
+  return imported;
 }
 export async function issue(secret,sub,role,seconds=86400) {
   const iat=Math.floor(Date.now()/1000);

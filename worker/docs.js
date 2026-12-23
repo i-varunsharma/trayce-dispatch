@@ -21,7 +21,7 @@ const paths={};
 const errorContent={'application/json':{schema:object({error:object({code:string,message:string})})}};
 const errors={400:'Malformed JSON or invalid input',401:'Missing or invalid credentials',
   403:'Action forbidden',404:'Resource not found',409:'Conflict with current state',
-  413:'Body exceeds 64 KiB',422:'Payment amount differs from order total',429:'Rate limit reached'};
+  413:'Body exceeds 64 KiB',422:'Payment amount differs from order total',429:'Rate limit reached',503:'Worker, database or support evidence unavailable'};
 function operation(method,path,summary,description,out,opts={}) {
   const parameters=Array.from(path.matchAll(/\{(\w+)\}/g),m=>({name:m[1],in:'path',required:true,schema:string}));
   if(opts.header) parameters.push({name:opts.header,in:'header',required:true,schema:string});
@@ -57,13 +57,14 @@ operation('post','/api/riders/{id}/location','Send GPS ping','Rider. Every five 
 operation('get','/api/riders/{id}/offers','List live offers','Rider. Each offer expires in 30 seconds.',object({offers:array(object({offer_id:string,order_id:string,expires_ms:integer,radius_m:integer}))}));
 operation('post','/api/riders/{id}/offers/{offerId}/accept','Accept offer','Rider. Send an empty body or a JSON object. Expired, full, offline and duplicate accepts return 409.',receipt,{errors:[409]});
 operation('get','/api/orders/{id}','Get order','Order participants or admin. ETA in seconds and ISO time. Null if unknown.',receipt);
-operation('get','/api/orders/{id}/track','Live tracking','Customer or admin. SSE event order contains the current JSON snapshot. Reconnect for latest state.',string,{sse:true});
-operation('post','/api/support/ask','Order support','Customer or admin. Returns verified order facts and operational timing. A threshold is not a promised delivery deadline.',
-  object({answer:string,status:string,tool_calls:array(string),...delayFields},['answer','status','delay_reason','tool_calls']),
-  {body:object({order_id:string,question:string}),example:{order_id:'ORDER_ID',question:'Why is my order late?'}});
+operation('get','/api/orders/{id}/track','Live tracking','Customer or admin. SSE event order contains the current JSON snapshot. Reconnect for latest state. Streams close on terminal status or token expiry. Stale rider coordinates are last known only, with online=false and no ETA.',string,{sse:true});
+operation('post','/api/support/ask','Order support','Customer or admin. Returns verified order facts and operational timing. Tool selection uses Gemini when configured with local fallback. Only authorized database facts are rendered. A threshold is not a promised delivery deadline.',
+  object({answer:string,status:string,order_id:string,intent:string,source:{type:'string',enum:['gemini','local']},eta_seconds:{...integer,nullable:true},location:{...point,nullable:true},tool_calls:array(string),...delayFields},['answer','status','delay_reason','tool_calls']),
+  {errors:[503],body:object({order_id:string,question:string}),example:{order_id:'ORDER_ID',question:'Why is my order late?'}});
 operation('get','/api/admin/delays','Review open orders','Admin. Oldest updates first, up to 200 records. age_seconds measures time since the last update.',
   object({orders:array(object({id:string,status:string,age_seconds:integer,...delayFields},['id','status','delay_reason','age_seconds']))}));
-operation('get','/health','Readiness','Database availability and pending dispatch count.',object({ok:{type:'boolean'},queued:integer}),{public:true});
+operation('get','/health','Readiness','Database and worker readiness, queued jobs and stalled work. HTTP 503 while unavailable.',object({ok:{type:'boolean'},queued:integer,worker:{type:'boolean'},stalled:{type:'boolean'}}),{public:true});
+paths['/health'].get.responses[503]={description:'Database unavailable, worker missing or dispatch stalled',content:{'application/json':{schema:object({ok:{type:'boolean'},queued:{...integer,nullable:true}})}}};
 export const spec={openapi:'3.0.3',info:{title:'Trayce',version:'1.0.0',description:'Dispatch and live tracking API. Evaluation sandbox for synthetic data only.'},
   paths,components:{securitySchemes:{bearerAuth:{type:'http',scheme:'bearer',bearerFormat:'JWT'}}}};
 export const docs=`<!doctype html><html lang="en"><head><meta charset="utf-8">

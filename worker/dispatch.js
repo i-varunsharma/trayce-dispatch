@@ -8,6 +8,15 @@ const held=`(SELECT count(*) FROM offers h WHERE h.rider_id=r.id
   AND h.state='PENDING' AND h.expires_ms>${NOW})`;
 const distance2='((r.x-s.x)*(r.x-s.x)+(r.y-s.y)*(r.y-s.y)+(r.z-s.z)*(r.z-s.z))';
 
+// Only break exact distance ties. A second pickup at the same shop adds
+// no pickup detour. A 0.004 degree disk bounds the extra drop leg by 445 m
+// on the sphere (longitude degrees always cost at most latitude degrees).
+const compatible=`CASE WHEN r.capacity=2 AND EXISTS (
+  SELECT 1 FROM orders paired INDEXED BY ready_assignments
+  WHERE paired.rider_id=r.id AND paired.status='READY' AND paired.restaurant_id=o.restaurant_id
+    AND (paired.lat-o.lat)*(paired.lat-o.lat)+(paired.lng-o.lng)*(paired.lng-o.lng)<=0.000016
+) THEN 0 ELSE 1 END`;
+
 // Drive each branch from a partial index. An order waiting without an offer
 // cannot have a stale rider. Picked-up orders remain with their rider.
 async function recoverOffline(db,limit) {
@@ -70,7 +79,7 @@ export async function drain(env, batchSize=12) {
           AND ${activeLoad}+${held}<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING')
         ORDER BY coalesce((SELECT max(prev.created_ms) FROM offers prev
-          WHERE prev.order_id=o.id AND prev.rider_id=r.id),0), ${distance2}, r.id LIMIT 1`,
+          WHERE prev.order_id=o.id AND prev.rider_id=r.id),0), ${distance2}, ${compatible}, r.id LIMIT 1`,
         uid(),radius,radius/111000,radius/111000,id,threshold),
       sql(db,`UPDATE orders SET due_ms=coalesce(
         (SELECT expires_ms FROM offers WHERE order_id=? AND state='PENDING'),${NOW}+1500)

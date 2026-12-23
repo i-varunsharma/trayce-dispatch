@@ -19,6 +19,7 @@ try {
   const databaseBytes=()=>c.db.prepare('PRAGMA page_count').first().page_count*c.db.prepare('PRAGMA page_size').first().page_size;
   const initialBytes=databaseBytes();
   let running=true,backlog=0,peakRSS=0,peakHeap=0,peakWal=0;
+  let monitorError;
   const monitor=(async()=>{
     while(running) {
       const start=performance.now();
@@ -33,10 +34,11 @@ try {
       peakWal=Math.max(peakWal,size()[1]);
       await sleep(250);
     }
-  })();
+  })().catch(err=>{monitorError=err;});
   let result;
   try { result=await simulate(c,n,r,seconds,scenario); }
   finally { running=false; await monitor; }
+  if(monitorError) throw monitorError;
   const report=audit(c.db);
   const final=await c.metrics();
   const [db,wal]=size();

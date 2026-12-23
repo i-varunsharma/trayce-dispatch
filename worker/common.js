@@ -48,7 +48,7 @@ export async function readBody(req) {
   const max=65536;
   const reader=req.body?.getReader();
   check(Number(req.headers.get('content-length'))<=max,413,'BODY_TOO_LARGE','Maximum 64 KiB');
-  const buf=new Uint8Array(max);
+  let buf;
   let size=0;
   while (reader) {
     const {value,done}=await reader.read();
@@ -58,9 +58,18 @@ export async function readBody(req) {
       await reader.cancel();
       throw new HttpError(413,'BODY_TOO_LARGE','Maximum 64 KiB');
     }
-    buf.set(value,size-value.length);
+    // Typical JSON requests fit in one chunk. Preserve the exact webhook bytes.
+    if(!buf) buf=value;
+    else {
+      if(buf.length<max) {
+        const first=buf;
+        buf=new Uint8Array(max);
+        buf.set(first);
+      }
+      buf.set(value,size-value.length);
+    }
   }
-  return buf.subarray(0,size);
+  return buf?.subarray(0,size)??new Uint8Array();
 }
 export function parseBody(bytes) {
   let obj;
