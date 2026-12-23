@@ -4,6 +4,8 @@ import {isolated} from '../tests/helpers.js';
 import {until} from './client.js';
 import {issue} from '../worker/auth.js';
 
+import {audit} from './audit.js';
+
 const c=await isolated({QUEUE_WORKERS:'1'});
 try {
   const {riders:[first,next],customers:[a],restaurants:[s]}=await c.actors(2);
@@ -16,6 +18,9 @@ try {
   await assert.rejects(c.accept(first,p),{status:409});
   await c.accept(next,replacement);
   await c.set(o.id,next,'PICKED_UP');
+  const waiting=await c.ready(a,s);
+  const held=await until(()=>offer(first));
+  await c.accept(first,held);
   const admin={token:await issue(c.env.JWT_SECRET,'smoke','admin')};
   const current=await c.get(o,a);
   const deadline=current.rider_location.seen_ms+60000;
@@ -28,12 +33,24 @@ try {
   assert.equal(stale.rider_id,next.id);
   assert.equal(stale.eta_seconds,null);
   const ops=await c.request('admin/delays',admin);
-  assert.equal(ops.orders[0].delay_category,'LOCATION_STALE');
+  assert.equal(ops.orders.find(row=>row.id===o.id).delay_category,'LOCATION_STALE');
   const support=await c.request('support/ask',a,{order_id:o.id,question:'Why is it late?'});
   assert.equal(support.delay_category,'LOCATION_STALE');
   assert.equal(support.status,'PICKED_UP');
   await c.ping(next);
   await c.set(o.id,next,'DELIVERED');
-  console.log({rotation_observed_ms_after_expiry:rotation,offline_observed_ms_after_cutoff:detected,
+  const reissued=await until(()=>offer(next));
+  assert.equal(reissued.order_id,waiting.id);
+  const race=await Promise.allSettled(Array.from({length:10},()=>c.accept(next,reissued)));
+  assert.equal(race.filter(x=>x.status==='fulfilled').length,1);
+  assert.ok(race.filter(x=>x.status==='rejected').every(x=>x.reason.status===409));
+  await assert.rejects(c.set(waiting.id,first,'PICKED_UP'),{status:403});
+  await c.set(waiting.id,next,'PICKED_UP');
+  await c.set(waiting.id,next,'DELIVERED');
+  const report=audit(c.db);
+  assert.equal(report.expired,1);
+  assert.equal(report.reassigned,1);
+  assert.equal(report.duplicates+report.capacity_violations+report.mismatches+report.invalid,0);
+  console.log({report,rotation_observed_ms_after_expiry:rotation,offline_observed_ms_after_cutoff:detected,
     status:(await c.get(o,a)).status});
 } finally { await c.close(); }

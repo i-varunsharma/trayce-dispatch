@@ -13,6 +13,8 @@
     "smoke": "node scripts/smoke.js",
     "benchmark": "node scripts/benchmark.js",
     "benchmark:sse": "node scripts/bench-sse.js",
+    "benchmark:geo": "node scripts/bench-geo.js",
+    "verify": "npm test && npm run benchmark:queue && npm run benchmark:geo && npm run benchmark:sse && npm run smoke && npm run benchmark -- 30 5 1 burst && npm run benchmark -- 100 100 12 dense && npm run benchmark -- 100 100 12 distributed && npm run benchmark -- 300 100 120",
     "benchmark:queue": "node scripts/bench-queue.js",
     "simulate": "node --env-file-if-exists=.env scripts/simulate.js",
     "demo": "node --env-file-if-exists=.env scripts/demo.js",

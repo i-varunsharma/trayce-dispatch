@@ -2,11 +2,17 @@ import {createHmac,randomUUID} from 'node:crypto';
 export const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const near={lat:28.6139,lng:77.209};
 export function client(base=process.env.BASE_URL||'http://127.0.0.1:'+(process.env.PORT||3000),secret=process.env.WEBHOOK_SECRET) {
+  const metrics={http_429:0,http_5xx:0,creation:[],ping:[]};
   const request=async(path,a,body,headers={},method=body===undefined?'GET':'POST')=>{
+    const start=performance.now();
     const r=await fetch(base+'/api/'+path,{method,headers:{'Content-Type':'application/json',
       ...(a?{Authorization:'Bearer '+a.token}:{}),...headers},
       body:typeof body==='string'?body:JSON.stringify(body),signal:AbortSignal.timeout(12000)});
     const text=await r.text();
+    if(r.status===429) metrics.http_429++;
+    if(r.status>=500) metrics.http_5xx++;
+    if(path==='orders') metrics.creation.push(performance.now()-start);
+    if(path.endsWith('/location')) metrics.ping.push(performance.now()-start);
     let data;
     try { data=JSON.parse(text); } catch { throw Error(path+' returned HTTP '+r.status+' without JSON'); }
     if(!r.ok) throw Object.assign(Error(path+' '+r.status+' '+data.error?.code+' '+data.error?.message),{status:r.status,data});
@@ -27,7 +33,7 @@ export function client(base=process.env.BASE_URL||'http://127.0.0.1:'+(process.e
     await set(o.id,s,'ACCEPTED');
     return set(o.id,s,'READY');
   }
-  return {request,create,pay,set,ready,
+  return {metricsHTTP:metrics,request,create,pay,set,ready,
     actors:(riders=2,restaurants=1,customers=1,rider_capacity=2,location=near)=>request('eval/actors',null,{riders,restaurants,customers,rider_capacity,near:location}),
     get:(o,a)=>request('orders/'+o.id,a),
     ping:(a,p=near)=>request('riders/'+a.id+'/location',a,p),
