@@ -42,7 +42,7 @@ export async function simulate(c,n=200,count=100,seconds=120,scenario='normal') 
   }
   const ready=new Map(),accepted=new Map(),finished=new Set(),active=new Map();
   const streams=[],sse=[],observed=[];
-  let pings=0,peak=0,duplicates=0,violations=0,done=false,submission=0,streamError;
+  let pings=0,peak=0,duplicates=0,violations=0,done=false,submission=0,completion=0,streamError;
   const start=Date.now(),elapsed=()=>Date.now()-start;
   async function drive(a,i) {
     const jobs=[];
@@ -62,6 +62,7 @@ export async function simulate(c,n=200,count=100,seconds=120,scenario='normal') 
         assert.equal(delivery.rider_id,a.id);
         active.set(a.id,active.get(a.id)-1);
         finished.add(id);
+        completion=elapsed();
       }
       for(const p of await c.offers(a)) {
         const o=await c.accept(a,p);
@@ -91,7 +92,6 @@ export async function simulate(c,n=200,count=100,seconds=120,scenario='normal') 
       submission=elapsed();
     });
     await Promise.all([submit,...riders.map(drive)]);
-    const completion=elapsed();
     await Promise.all(streams);
     if(streamError) throw streamError;
     for(const size of [ready.size,accepted.size,finished.size]) assert.equal(size,n);

@@ -1,22 +1,26 @@
-# Launch checklist
+# Railway release checklist
 
-Run these checks before using the competition link. This build runs one long-lived Node.js service with its own background thread. No separate web frontend is required.
+Use a single long-running Node 24 service with one persistent volume. The repository contains a start script and an engine constraint. No Docker image, build-time database, separate worker service or frontend is needed. Local verification does not exercise Railway.
 
-## Before a push
+## Before publication
 
-- [ ] Check the remote owner and branch. Inspect any auto-deployment rules first.
-- [ ] Review the staging area with git diff --cached --stat and git diff --cached. Keep secrets and generated databases out of Git. A public GitHub repository can expose every committed revision.
-- [ ] Confirm local tests and a fresh demo. Understand which changes came from the starter and which changes you made.
-- [ ] For a previously initialized repo, reconcile the existing README and ignore patterns before staging. Do not replace someone else's files.
+- [ ] Complete independent review of the revision, CI configuration and any linked branch deployment triggers. Confirm owner and branch. Check the full history for private material before publication.
+- [ ] Run `npm run verify` with Node 24. Inspect the audit output and tail latencies. Check the [performance report](PERFORMANCE.md) for the scope of the measurements.
+- [ ] Confirm authorization to publish and deploy, provider quotas and the expected service and storage costs. Keep all test credentials private.
 
-## Railway plan
+## Service configuration
 
-- [ ] Check resource costs and which GitHub branch triggers deployment. A connected account alone tells you nothing about this project's deployment status.
-- [ ] Choose a single always-running service with Node 24 and npm start. Set HOST to 0.0.0.0 and use the PORT provided by Railway. Configure /health as the health check.
-- [ ] Mount a persistent volume at /data, and set DB_FILE to /data/trayce.sqlite. Keep one service replica for this SQLite design. Start with one worker.
-- [ ] Use a fresh random JWT_SECRET with at least 32 characters. Configure WEBHOOK_SECRET privately with the evaluator's exact test value from the brief. Use EVAL_ENABLED=true only in the synthetic evaluation environment. Do not copy the local .env to a public repository.
-- [ ] Verify /health and /docs from a signed-out browser. Test actor provisioning and the entire order lifecycle through the public URL. Confirm that SSE events arrive through the hosting proxy and that a restart retains orders. Recheck the 30-second expiry with wall-clock time.
-- [ ] Record measured performance separately for local and hosted tests. Check whether the evaluator accepts a small intent classifier with function calls for the AI requirement.
-- [ ] After evaluation, turn off test provisioning, rotate test credentials and remove synthetic data appropriately.
+1. Select the repository root, Node 24, one replica, always running, start command `npm start`. Use the host-provided PORT, HOST=0.0.0.0 and health path `/health`. Start with QUEUE_WORKERS=1. The app binds its HTTP server and starts its own dispatch thread.
+2. Mount a persistent volume at `/data` and set DB_FILE=/data/trayce.sqlite. Verify write access to the whole directory for the DB, WAL and shared-memory files. The volume must be mounted at startup. Startup applies migrations before serving requests. Leave build and pre-deploy steps free of database writes. See [Railway volumes](https://docs.railway.com/volumes).
+3. Generate JWT_SECRET privately with at least 32 random characters. Supply the exact evaluator WEBHOOK_SECRET separately. The server rejects missing or identical keys. Do not run local setup in deployment or upload a laptop environment file. EVAL_ENABLED=true is for synthetic evaluation only. The factory dispenses working actor credentials.
+4. Configure RADIUS_M=5000 and SURGE_RADIUS_M=8000. Keep documented delay defaults unless operations requests changes. GEMINI_API_KEY is optional. GEMINI_MODEL defaults to gemini-3.5-flash-lite. Verify model entitlement and quota before enabling it.
+5. Configure an unbuffered path for event streams with idle timeouts above 15 seconds. Pass Authorization and X-Signature through unchanged and preserve raw payment bytes. A shared reverse proxy can concentrate public rate limits. Forwarded IP headers do not change the quota.
 
-References: [Railway networking](https://docs.railway.com/networking/troubleshooting/application-failed-to-respond), [persistent volumes](https://docs.railway.com/volumes), [GitHub triggers](https://docs.railway.com/deployments/github-autodeploys).
+## Operational checks after authorized deployment
+
+- [ ] Confirm the runtime version, volume mount and public HTTPS URL. Check /health, /docs and /openapi.json without credentials. Readiness returns 503 for inaccessible DB, no successful worker heartbeat within ten seconds or a dispatch job overdue by more than 30 seconds. New processes can briefly report 503 during startup. A pending reservation is counted in queued until assignment. See [Railway health checks](https://docs.railway.com/deployments/healthchecks).
+- [ ] Run the synthetic actor and signed payment flow with a fresh idempotency key. Exercise duplicate payments and an unauthorized order read. Verify rider movement, heartbeat, reconnect and terminal closure through the actual public proxy. Verify a 30-second expired offer is rejected.
+- [ ] Verify a support request returns source=gemini with a genuine key, then check fallback without it. Confirm unknown causes remain unconfirmed. Never log authorization headers or signed bodies.
+- [ ] Restart and confirm a committed order, its history and outstanding work survive. Monitor oldest due work, worker retries, CPU, memory, 429s, 5xx, SSE disconnects and disk growth. Keep local and hosted results separate.
+- [ ] Before future upgrades, take a consistent snapshot with an SQLite backup tool or quiesce the service and copy a cleanly closed DB. Test restoration in isolation with integrity and foreign-key checks. A live WAL database may contain commits outside the main file. If migration or readiness fails, stop new traffic, preserve the failed volume and restore a tested compatible revision and snapshot. Reconcile any later payments and orders before resuming.
+- [ ] After evaluation, disable test provisioning, rotate test secrets and handle retained synthetic data according to an agreed retention policy.

@@ -43,8 +43,9 @@ try {
   const final=await c.metrics();
   const [db,wal]=size();
   console.log(JSON.stringify({...result,...report,peak_sampled_queued:backlog,health_ms:distribution(health),
-    peak_rss:peakRSS,peak_heap:peakHeap,peak_wal:peakWal,db,wal,initial_files:initial,
+    peak_rss:Math.max(peakRSS,final.rss),peak_heap:Math.max(peakHeap,final.heapUsed),peak_wal:Math.max(peakWal,wal),db,wal,initial_files:initial,
     logical_bytes_per_order:(databaseBytes()-initialBytes)/n,final},null,2));
+  assert.ok(result.completion_ms>=result.submission_ms);
   for(const key of ['invalid','mismatches','duplicates','capacity_violations','jobs','pending','unassigned','remaining_load'])
     assert.equal(report[key],0,key);
   for(const key of ['created','paid','restaurant_accepted','ready','assigned','picked_up','delivered'])

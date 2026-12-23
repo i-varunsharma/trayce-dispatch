@@ -1,6 +1,6 @@
 # Trayce handoff
 
-Current baseline is a portable Node.js 24 JavaScript backend with a SQLite queue, a separate worker thread, SSE and local intent classification. No external packages or paid model APIs are required. Local configuration, data, previous cloud project IDs and build outputs are deliberately excluded.
+Current baseline is a portable Node.js 24 JavaScript backend with a SQLite queue, a separate worker thread, SSE, optional Gemini tool selection and a local classifier. No external packages or paid model APIs are required. Local configuration, data, previous cloud project IDs and build outputs are deliberately excluded.
 
 ## First local session
 
@@ -57,3 +57,10 @@ Never paste credentials, private details or signed request bodies here.
 - `worker/delays.js` and `worker/support.js` share rules across support and admin. Existing delay_reason and admin age_seconds remain. New clocks separate order age, stage age, time ready, current assignment search and rider ping age. Only an assignment revocation restarts the search after readiness. No claimed root cause. README and worker/docs.js describe the fields. Operational defaults are 120/180/1200/180/420 seconds for payment, restaurant acceptance, preparation, dispatch and pickup. Transit uses the pickup estimate plus 300 seconds. Fixed rider offline and offer deadlines remain 60 and 30 seconds.
 - Node 24.24.0 npm test passed 37/37 before changes in 3.484 s. Initial eight regression tests failed on the baseline. Focused runs passed 10/10 then 14/14. Final npm test passed 52/52 in 3.685 s, zero failed, skipped or cancelled. New tests/history.test.js and tests/delays.test.js cover concurrent retries, rollback in both directions, temporary v1/v2 database copies migrated twice, legacy unknowns, repeated recovery, threshold boundaries, ETA stability and response compatibility. No existing test changed. Syntax and whitespace checks passed. SQLite query plans used latest_order_event, order_timeline, live_orders and offer_history.
 - Limitations include unknown legacy durations, heuristic thresholds and ETA, and the existing 200-order admin limit. No load testing. No active editor. Next task when authorized is to review this diff before adding read-only AI tools.
+
+## Local release candidate · 2026-12-24
+
+- Started on clean main at d51fe8c. Event history and delay classification were already committed. Baseline 52/52 on Node 24.24.0. Local commits use the configured GitHub noreply identity. No push, deployment or public provisioning. Work uses disposable SQLite databases and loopback ports. The pre-existing development process and database remain untouched.
+- cdd05d3 wakes a worker after READY and limits recovery to pending or assigned work. Migration 0004 adds ready_assignments and covers due-time ties. 764fa68 adds Gemini selection with authorization before the network call, an independent fresh snapshot after the call and local multilingual fallback. No Gemini key was available. Live verification remains pending.
+- f6d4047 adds per-order SSE fan-out, worker recovery notifications, a five-second safety refresh, heartbeat and readiness checks. 83b70fe adds historical auditing, a real deadline smoke test, geo fixtures and HTTP benchmarks. 6752861 adds migration 0005 for active work, a same-shop route tie-break, HTTP allocation changes, operational checks and CI.
+- 75/75 tests passed with zero skips or failures in 2.539 s. A fresh git archive started via npm start with injected settings and no .env. Health, docs and OpenAPI returned 200, the demo delivered and the temporary DB passed integrity_check after SIGTERM. The first 300-order load test delivered all 300 with 2,400 events, zero overlapping owners or overloads. A complete npm run verify rerun follows.

@@ -42,11 +42,11 @@ Ab R1 ke paas ek hi slot bacha hai. A aur B dono requests ko stale screen par sl
 
 Har rider ki last location usi row mein update hoti hai. 100 riders har 5 seconds ping karein toh average 20 writes per second. 60 seconds tak ping na aaye toh rider selection mein offline hai. Latitude index search area chhota karta hai. 3D unit coordinates se distance compare hoti hai.
 
-Customer SSE connection kholta hai. Server pehle current snapshot bhejta hai, phir changes. Ye version database ko roughly har 750 ms per stream check karta hai. Rider pickup se pehle restaurant tak aur uske baad customer tak ka estimate hota hai. Acknowledged limitation hai ki actual roads aur traffic ka data nahi hai.
+Customer SSE connection kholta hai. Server pehle current snapshot bhejta hai, phir changes. Ek order ke viewers database read share karte hain. Commit par update milta hai aur miss hua signal pakadne ke liye har 5 seconds mein ek safety check hota hai. Rider pickup se pehle restaurant tak aur uske baad customer tak ka estimate hota hai. Acknowledged limitation hai ki actual roads aur traffic ka data nahi hai.
 
 ## 6. Support aur operations
 
-worker/support.js mein question se intent classify hota hai. get_order, get_tracking aur classify_delay actual facts dete hain. Agar rider assigned nahi hai toh system us stage ko report karta hai. Baarish ya traffic khud se assume nahi karta. Local classifier aur templates hain. External LLM integrate nahi hua hai.
+worker/support.js mein question se intent classify hota hai. get_order, get_tracking, get_delay_evidence aur get_order_history authorized record se facts nikalte hain. Agar rider assigned nahi hai toh system us stage ko report karta hai. Baarish ya traffic khud se assume nahi karta. Key ho toh Gemini tool select kar sakta hai. Key missing ho ya provider fail ho toh local classifier kaam karta hai. Jawab backend banata hai.
 
 ## 7. Interview practice
 
