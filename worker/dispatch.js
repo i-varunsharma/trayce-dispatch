@@ -39,13 +39,15 @@ async function recoverOffline(db,limit) {
     );
   }
   await db.batch(tasks);
+  return stale.map(row=>row.id);
 }
 
 // Jobs live in the partial index on due_ms. Two consumers may read the same job.
 // The write transaction below checks due_ms again, so a stale read cannot issue a second offer.
 export async function drain(env, batchSize=12) {
   const db=env.DB;
-  await recoverOffline(db,batchSize);
+  const recovered=await recoverOffline(db,batchSize);
+  if(recovered) env.onRecovered?.(recovered);
   const due=await rows(db,`SELECT id FROM orders WHERE due_ms<=${NOW} ORDER BY due_ms,id LIMIT ?`,batchSize);
   if (!due.length) return 0;
   const normal=Number(env.RADIUS_M||5000);

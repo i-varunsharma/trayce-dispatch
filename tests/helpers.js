@@ -8,7 +8,7 @@ import {connect} from '../local/db.js';
 import {client} from '../scripts/client.js';
 
 export async function startServer(env) {
-  const server=fork(new URL('../local/server.js',import.meta.url),[],{env,execArgv:[]});
+  const server=fork(new URL('../local/server.js',import.meta.url),[],{env,execArgv:env.MEMORY_PROBE==='true'?['--expose-gc']:[]});
   async function stop() {
     if(server.exitCode!==null || server.signalCode!==null) return;
     const stopped=once(server,'exit');
@@ -18,7 +18,12 @@ export async function startServer(env) {
   try {
     const [{port}]=await once(server,'message',{signal:AbortSignal.timeout(10000)});
     const base='http://127.0.0.1:'+port;
-    return {...client(base,env.WEBHOOK_SECRET),base,stop};
+    const metrics=async()=>{
+      const result=once(server,'message',{signal:AbortSignal.timeout(5000)});
+      server.send('metrics');
+      return (await result)[0];
+    };
+    return {...client(base,env.WEBHOOK_SECRET),base,stop,metrics};
   } catch(err) {
     await stop();
     throw err;

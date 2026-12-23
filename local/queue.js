@@ -4,6 +4,8 @@ import {drain} from '../worker/dispatch.js';
 import {delay} from '../worker/common.js';
 
 const env={...workerData, DB:connect(workerData.file)};
+env.onRecovered=ids=>parentPort.postMessage({ids});
+let heartbeat=0;
 let stop=false;
 let resume;
 parentPort.on('message',message=>{
@@ -23,7 +25,12 @@ function waitForWork() {
 while(!stop) {
   try {
     const n=await drain(env);
+    if(Date.now()-heartbeat>=1000) {
+      heartbeat=Date.now();
+      parentPort.postMessage({heartbeat});
+    }
     if(n<12 && !stop) await waitForWork();
+    else await new Promise(resolve=>setImmediate(resolve));
   } catch(err) {
     console.error('Dispatch retry',err);
     await delay(500);

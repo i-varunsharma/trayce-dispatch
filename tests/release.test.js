@@ -7,7 +7,7 @@ import {drain} from '../worker/dispatch.js';
 import {connect} from '../local/db.js';
 
 test('tracking stops when a JWT expires during the wait between polls',async t=>{
-  t.mock.timers.enable({apis:['Date'],now:100000});
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:100000});
   let reads=0;
   const DB={prepare(){reads++;throw Error('query after expiry');}};
   const req=new Request('http://localhost/');
@@ -96,4 +96,86 @@ test('support ignores conflicting claims and uses only the authorized order snap
   assert.doesNotMatch(answer.answer,/traffic|DELIVERED/i);
   assert.ok(!JSON.stringify(answer).includes(other.id));
   await assert.rejects(ask(other.id),{status:403});
+});
+
+test('worker recovery and replacement reach the same subscriber, then cleanup on repeated disconnect',async t=>{
+  const c=await setup(t,{BENCHMARK:'true'});
+  const {riders:[r,b],customers:[a],restaurants:[s]}=await c.actors(2);
+  const o=await c.ready(a,s);
+  await c.accept(r,await until(async()=>(await c.offers(r))[0]));
+  const open=async()=>{
+    const res=await fetch(c.base+'/api/orders/'+o.id+'/track',{
+      headers:{authorization:'Bearer '+a.token},signal:AbortSignal.timeout(7000)});
+    return res.body.pipeThrough(new TextDecoderStream()).getReader();
+  };
+  const reader=await open();
+  const next=async()=>JSON.parse((await reader.read()).value.split('data: ')[1]);
+  assert.equal((await next()).rider_id,r.id);
+  c.db.prepare('UPDATE actors SET seen_ms=seen_ms-60000 WHERE id=?').bind(r.id).all();
+  const revoked=await next();
+  assert.equal(revoked.rider_id,null);
+  assert.equal(revoked.eta_seconds,null);
+  await c.accept(b,await until(async()=>(await c.offers(b))[0]));
+  assert.equal((await next()).rider_id,b.id);
+  await reader.cancel();
+  for(let i=0;i<10;i++) await (await open()).cancel();
+  await until(async()=>(await c.metrics()).subscriptions===0);
+});
+
+test('slow streams coalesce snapshots, keep alive, and close on cancellation',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:100000});
+  let notify,released=0;
+  const hub={subscribe(_a,_o,send){ notify=send; return ()=>released++; }};
+  const reader=stream(new Request('http://localhost'),{hub},{exp:200},{status:'READY'}).body.getReader();
+  for(let i=0;i<100;i++) notify({status:'PICKED_UP',updated_at:i});
+  const read=async()=>new TextDecoder().decode((await reader.read()).value);
+  assert.match(await read(),/READY/);
+  assert.match(await read(),/"updated_at":99/);
+  t.mock.timers.tick(15000);
+  assert.match(await read(),/keepalive/);
+  await reader.cancel();
+  assert.equal(released,1);
+});
+
+test('health checks worker liveness, overdue work and DB failure',async t=>{
+  const c=await setup(t,{QUEUE_WORKERS:'1'});
+  await until(async()=>(await fetch(c.base+'/health')).ok);
+  const {default:app}=await import('../worker/index.js');
+  const check=env=>app.fetch(new Request('http://localhost/health'),env);
+  assert.equal((await check({DB:c.db,workerReady:()=>false})).status,503);
+  assert.equal((await check({DB:{}})).status,503);
+  const fake={prepare:()=>({first:()=>({queued:1,oldest:Date.now()-31000})})};
+  assert.equal((await check({DB:fake})).status,503);
+});
+
+test('cancel and accept serialize, releasing capacity for independent work',async t=>{
+  const c=await setup(t);
+  const {riders:[r],restaurants:[s],customers:[a]}=await c.actors(1,1,1,1);
+  const o=await c.ready(a,s);
+  const p=await until(async()=>(await c.offers(r))[0]);
+  const [attempt,cancel]=await Promise.allSettled([c.accept(r,p),c.set(o.id,s,'CANCELLED')]);
+  assert.equal(cancel.status,'fulfilled');
+  if(attempt.status==='rejected') assert.equal(attempt.reason.status,409);
+  assert.equal((await c.get(o,a)).status,'CANCELLED');
+  const another=await c.ready(a,s);
+  const replacement=await until(async()=>(await c.offers(r))[0]);
+  assert.equal(replacement.order_id,another.id);
+  await c.accept(r,replacement);
+});
+
+test('acceptance at the exact offer deadline is rejected and the next eligible rider wins',async t=>{
+  const {NOW}=await import('../worker/common.js');
+  const {accept}=await import('../worker/dispatch.js');
+  const c=await setup(t,{QUEUE_WORKERS:'0'});
+  const {riders:[r,next],restaurants:[s],customers:[a]}=await c.actors(2);
+  await c.ready(a,s);
+  c.db.prepare('UPDATE actors SET seen_ms=seen_ms-59000 WHERE id=?').bind(r.id).all();
+  await drain({DB:c.db});
+  const [p]=await c.offers(r);
+  assert.ok(p);
+  await c.ping(r);
+  const DB={...c.db,prepare:q=>c.db.prepare(q.replaceAll(NOW,String(p.expires_ms)))};
+  await assert.rejects(accept(DB,r.id,p.offer_id),{status:409});
+  await drain({DB});
+  assert.equal((await c.offers(next))[0].order_id,p.order_id);
 });

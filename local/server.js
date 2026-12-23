@@ -1,27 +1,57 @@
+import {monitorEventLoopDelay} from 'node:perf_hooks';
 import http from 'node:http';
 import {Worker} from 'node:worker_threads';
 import {Readable} from 'node:stream';
 import {connect} from './db.js';
+import {trackingHub} from '../worker/tracking.js';
 import app from '../worker/index.js';
 
 const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
-if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
+if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET || JWT_SECRET===WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
+const workerCount=Number(process.env.QUEUE_WORKERS??1);
+if(!Number.isSafeInteger(workerCount) || workerCount<0 || workerCount>32) throw Error('Invalid QUEUE_WORKERS');
+for(const radius of [RADIUS_M,SURGE_RADIUS_M]) {
+  if(radius!==undefined && (!Number.isInteger(Number(radius)) || radius<=0 || radius>Math.PI*6371000))
+    throw Error('Invalid dispatch radius');
+}
 const file=process.env.DB_FILE || 'data/trayce.sqlite';
 const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,DB:connect(file,true)};
+// Optional measurements go only to the parent of an isolated benchmark process.
+const metrics={subscriptions:0,trackingReads:0};
+env.hub=trackingHub(env.DB,metrics);
+if(process.send && process.env.BENCHMARK==='true') {
+  const loop=monitorEventLoopDelay({resolution:10});
+  loop.enable();
+  const cpu=process.cpuUsage();
+  process.on('message',msg=>{
+    if(msg!=='metrics') return;
+    if(process.env.MEMORY_PROBE==='true') global.gc();
+    const {rss,heapUsed}=process.memoryUsage(),used=process.cpuUsage(cpu);
+    process.send({...metrics,rss,heapUsed,cpu_ms:(used.user+used.system)/1000,
+      loop_p99_ms:loop.percentile(99)/1e6,loop_max_ms:loop.max/1e6});
+  });
+  process.channel.unref();
+}
 let closing=false;
+const streams=new Set();
 const workers=new Set();
 // A hint after commit shortens idle latency. The queue survives a missed hint.
 env.onReady=()=>workers.values().next().value?.postMessage('ready');
+env.workerReady=()=>!closing && [...workers].some(w=>Date.now()-w.heartbeat<10000);
 function spawn() {
   const worker=new Worker(new URL('./queue.js',import.meta.url),{
     workerData:{file,RADIUS_M,SURGE_RADIUS_M}
+  });
+  worker.on('message',({heartbeat,ids})=>{
+    if(heartbeat) worker.heartbeat=heartbeat;
+    if(ids) for(const id of ids) env.hub.refresh(id);
   });
   worker.on('error',console.error);
   workers.add(worker);
   worker.on('exit',()=>{ workers.delete(worker); if(!closing) setTimeout(()=>{if(!closing) spawn();},250); });
   return worker;
 }
-for(let i=0;i<Number(process.env.QUEUE_WORKERS||1);i++) spawn();
+for(let i=0;i<workerCount;i++) spawn();
 const server=http.createServer(async(req,res)=>{
   const abort=new AbortController();
   res.on('close',()=>abort.abort());
@@ -30,6 +60,10 @@ const server=http.createServer(async(req,res)=>{
       body:['GET','HEAD'].includes(req.method)?undefined:Readable.toWeb(req),
       duplex:'half',signal:abort.signal});
     const result=await app.fetch(r,{...env,peerAddress:req.socket.remoteAddress},null);
+    if(result.headers.get('content-type')?.startsWith('text/event-stream')) {
+      streams.add(res);
+      res.once('close',()=>streams.delete(res));
+    }
     res.writeHead(result.status,Object.fromEntries(result.headers));
     if(!result.body) return res.end();
     const stream=Readable.fromWeb(result.body);
@@ -47,9 +81,12 @@ server.listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1',()=>{
 });
 function stop() {
   closing=true;
+  if(server.listening) {
+    server.close(()=>env.DB.close());
+    for(const res of streams) res.end();
+    setTimeout(()=>server.closeAllConnections(),5000).unref();
+  }
   workers.forEach(w=>w.postMessage('stop'));
-  server.close(()=>{env.DB.close(); process.exit(0);});
-  server.closeAllConnections();
 }
 process.once('SIGTERM',stop);
 process.once('SIGINT',stop);

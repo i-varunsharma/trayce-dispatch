@@ -19,8 +19,13 @@ async function route(req,env,ctx) {
   if(get && (path==='/' || path==='/docs')) return new Response(docs,{headers:{'content-type':'text/html; charset=utf-8'}});
   if(get && path==='/openapi.json') return response(spec);
   if(get && path==='/health') {
-    const result=await one(db,'SELECT count(*) AS queued FROM orders WHERE due_ms IS NOT NULL');
-    return response({ok:true,queued:result.queued});
+    try {
+      const {queued,oldest}=await one(db,'SELECT count(*) AS queued,min(due_ms) AS oldest FROM orders WHERE due_ms IS NOT NULL');
+      const worker=env.workerReady?.()??true;
+      const stalled=oldest!=null && Date.now()-oldest>30000;
+      const ok=worker && !stalled;
+      return response({ok,queued,worker,stalled},ok?200:503);
+    } catch { return response({ok:false,queued:null},503); }
   }
   check(db && env.JWT_SECRET?.length>=32 && env.WEBHOOK_SECRET,503,'UNCONFIGURED','Server configuration incomplete');
   // Only the transport supplies this address. Forwarded headers are untrusted.
@@ -34,7 +39,9 @@ async function route(req,env,ctx) {
     limit('webhook:'+peer,2400);
     const raw=await readBody(req);
     await verifyWebhook(env.WEBHOOK_SECRET,req.headers.get('x-signature'),raw);
-    return response(await pay(db,parseBody(raw)));
+    const payment=await pay(db,parseBody(raw));
+    env.hub?.refresh(payment.id);
+    return response(payment);
   }
   const a=await authenticate(req,env.JWT_SECRET);
   limit('requests:'+a.sub,2400);
@@ -52,6 +59,7 @@ async function route(req,env,ctx) {
     const [,id,action]=order;
     if(post && action==='status') {
       const result=await changeStatus(db,a,id,await json());
+      env.hub?.refresh(id);
       if(result.status==='READY') env.onReady?.();
       if(['READY','DELIVERED','CANCELLED'].includes(result.status)) wake();
       return response(result);
@@ -68,6 +76,7 @@ async function route(req,env,ctx) {
     riderOnly(a,id);
     if(post && action==='location' && !offer) {
       const result=await ping(db,id,await json());
+      env.hub?.ping(id);
       wake();
       return response(result);
     }
@@ -80,7 +89,9 @@ async function route(req,env,ctx) {
       const raw=await readBody(req);
       if(raw.length) parseBody(raw);
       wake();
-      return response(await accept(db,id,offer));
+      const assigned=await accept(db,id,offer);
+      env.hub?.refresh(assigned.id);
+      return response(assigned);
     }
   }
   throw new HttpError(404,'NOT_FOUND','No such endpoint');

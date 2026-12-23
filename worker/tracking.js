@@ -1,4 +1,4 @@
-import {one, meters, delay, NOW, travelSeconds} from './common.js';
+import {one, meters, NOW, travelSeconds} from './common.js';
 import {owner,orderJson} from './orders.js';
 import {delayColumns} from './delays.js';
 
@@ -28,40 +28,110 @@ export function snapshotFromRow(o) {
     eta:seconds===null?null:new Date(o.now_ms+seconds*1000).toISOString()};
 }
 
-// Keep one snapshot in memory per connection. Reconnect always gets the latest state.
+// Each subscriber was independently authorized by snapshot(). Order ownership
+// is immutable. Only connected orders have cached state or a recovery timer.
+export function trackingHub(db,metrics) {
+  const orders=new Map(),riders=new Map();
+  function index(entry,rider) {
+    const prior=riders.get(entry.rider);
+    prior?.delete(entry);
+    if(prior?.size===0) riders.delete(entry.rider);
+    entry.rider=rider;
+    if(rider) {
+      if(!riders.has(rider)) riders.set(rider,new Set());
+      riders.get(rider).add(entry);
+    }
+  }
+  function schedule(entry,snap) {
+    clearTimeout(entry.timer);
+    const loc=snap.rider_location;
+    const wait=loc?.online?Math.min(5000,Math.max(1,loc.seen_ms+60000-Date.now())):5000;
+    entry.timer=setTimeout(()=>refresh(entry.id),wait);
+  }
+  async function refresh(id) {
+    const entry=orders.get(id);
+    if(!entry) return;
+    const version=++entry.version;
+    try {
+      if(metrics) metrics.trackingReads++;
+      const snap=await snapshot(db,entry.owner,id);
+      if(orders.get(id)!==entry || entry.version!==version) return;
+      index(entry,snap.rider_id);
+      schedule(entry,snap);
+      for(const send of entry.listeners) send(snap);
+    } catch {
+      for(const send of entry.listeners) send(null);
+    }
+  }
+  function subscribe(actor,initial,send) {
+    const {id}=initial;
+    let entry=orders.get(id);
+    if(!entry) {
+      entry={id,owner:{role:actor.role,sub:actor.sub},listeners:new Set(),version:0};
+      orders.set(id,entry);
+      index(entry,initial.rider_id);
+      schedule(entry,initial);
+    }
+    entry.listeners.add(send);
+    if(metrics) metrics.subscriptions++;
+    return ()=>{
+      if(!entry.listeners.delete(send)) return;
+      if(metrics) metrics.subscriptions--;
+      if(entry.listeners.size) return;
+      clearTimeout(entry.timer);
+      index(entry,null);
+      orders.delete(id);
+    };
+  }
+  return {subscribe,refresh,ping(rider){
+    for(const entry of riders.get(rider)??[]) refresh(entry.id);
+  }};
+}
+
+const encoder=new TextEncoder();
 export function stream(req,env,a,initial) {
-  const encoder=new TextEncoder();
-  let stopped=false, snap=initial, key='', heartbeat=0;
+  const hub=env.hub??trackingHub(env.DB,env.metrics);
+  let release,timer,controller,stopped=false,key='',pending;
+  const expired=()=>Date.now()>=a.exp*1000;
+  function stop() {
+    if(stopped) return;
+    stopped=true;
+    clearTimeout(timer);
+    release?.();
+    req.signal.removeEventListener('abort',stop);
+    controller.close();
+  }
+  function heartbeat() {
+    if(expired()) return stop();
+    if(controller.desiredSize>0) controller.enqueue(encoder.encode(': keepalive\n\n'));
+    schedule();
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer=setTimeout(heartbeat,Math.min(15000,a.exp*1000-Date.now()));
+  }
+  function send(snap) {
+    if(stopped) return;
+    if(!snap || expired() || req.signal.aborted) return stop();
+    // Slow consumers get only the most recent pending snapshot.
+    if(controller.desiredSize<=0) { pending=snap; return; }
+    pending=null;
+    const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location]);
+    if(next===key) return;
+    key=next;
+    controller.enqueue(encoder.encode('event: order\ndata: '+JSON.stringify(snap)+'\n\n'));
+    if(terminal(snap)) stop();
+    else schedule();
+  }
   const body=new ReadableStream({
-    async pull(controller) {
-      try {
-        while (!stopped && !req.signal.aborted && Date.now()<a.exp*1000) {
-          if (!snap) {
-            await delay(750);
-            if (stopped || req.signal.aborted || Date.now()>=a.exp*1000) break;
-            snap=await snapshot(env.DB,a,initial.id);
-            if (stopped || req.signal.aborted || Date.now()>=a.exp*1000) break;
-          }
-          const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location]);
-          if (next!==key) {
-            key=next;
-            controller.enqueue(encoder.encode('event: order\ndata: '+JSON.stringify(snap)+'\n\n'));
-            if(terminal(snap)) controller.close();
-            heartbeat=Date.now();
-            snap=null;
-            return;
-          }
-          snap=null;
-          if(Date.now()-heartbeat>=15000) {
-            heartbeat=Date.now();
-            controller.enqueue(encoder.encode(': keepalive\n\n'));
-            return;
-          }
-        }
-        if(!stopped) controller.close();
-      } catch(err) { if(!stopped) controller.error(err); }
+    start(c) {
+      controller=c;
+      release=hub.subscribe(a,initial,send);
+      req.signal.addEventListener('abort',stop,{once:true});
+      send(initial);
     },
-    cancel() { stopped=true; }
+    pull(){ if(pending) send(pending); },
+    cancel(){ if(!stopped){ stopped=true; clearTimeout(timer); release?.(); req.signal.removeEventListener('abort',stop); } }
   });
   return new Response(body,{headers:{'content-type':'text/event-stream; charset=utf-8',
     'cache-control':'no-store, no-transform','x-accel-buffering':'no'}});
