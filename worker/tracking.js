@@ -36,8 +36,9 @@ export function stream(req,env,a,initial) {
         while (!stopped && !req.signal.aborted && Date.now()<a.exp*1000) {
           if (!snap) {
             await delay(750);
-            if (stopped || req.signal.aborted) break;
+            if (stopped || req.signal.aborted || Date.now()>=a.exp*1000) break;
             snap=await snapshot(env.DB,a,initial.id);
+            if (stopped || req.signal.aborted || Date.now()>=a.exp*1000) break;
           }
           const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location]);
           if (next!==key) {

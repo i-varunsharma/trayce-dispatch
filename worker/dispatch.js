@@ -8,14 +8,17 @@ const held=`(SELECT count(*) FROM offers h WHERE h.rider_id=r.id
   AND h.state='PENDING' AND h.expires_ms>${NOW})`;
 const distance2='((r.x-s.x)*(r.x-s.x)+(r.y-s.y)*(r.y-s.y)+(r.z-s.z)*(r.z-s.z))';
 
-// live_orders restricts the search to READY. Picked-up orders stay with their
-// rider and surface as LOCATION_STALE in the existing admin delays view.
+// Drive each branch from a partial index. An order waiting without an offer
+// cannot have a stale rider. Picked-up orders remain with their rider.
 async function recoverOffline(db,limit) {
-  const stale=await rows(db,`SELECT o.id,coalesce(o.accepted_offer,p.id) AS offer_id
-    FROM orders o
-    LEFT JOIN offers p ON p.order_id=o.id AND p.state='PENDING' AND p.expires_ms>${NOW}
-    JOIN actors r ON r.id=coalesce(o.rider_id,p.rider_id)
-    WHERE o.status='READY' AND r.seen_ms<=${offlineCutoff} LIMIT ?`,limit);
+  const stale=await rows(db,`SELECT p.order_id AS id,p.id AS offer_id
+    FROM offers p INDEXED BY one_open JOIN actors r ON r.id=p.rider_id
+    WHERE p.state='PENDING' AND p.expires_ms>${NOW} AND r.seen_ms<=${offlineCutoff}
+    UNION ALL
+    SELECT o.id,o.accepted_offer
+    FROM orders o INDEXED BY ready_assignments JOIN actors r ON r.id=o.rider_id
+    WHERE o.status='READY' AND o.rider_id IS NOT NULL AND r.seen_ms<=${offlineCutoff}
+    LIMIT ?`,limit);
   if(!stale.length) return;
   const tasks=[];
   for(const {id,offer_id} of stale) {

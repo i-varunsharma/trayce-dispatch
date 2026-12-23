@@ -5,14 +5,29 @@ import {delay} from '../worker/common.js';
 
 const env={...workerData, DB:connect(workerData.file)};
 let stop=false;
-parentPort.once('message',()=>{ stop=true; });
+let resume;
+parentPort.on('message',message=>{
+  if(message==='stop') stop=true;
+  resume?.();
+});
+function waitForWork() {
+  return new Promise(resolve=>{
+    const timer=setTimeout(()=>resume(),150);
+    resume=()=>{
+      clearTimeout(timer);
+      resume=undefined;
+      resolve();
+    };
+  });
+}
 while(!stop) {
   try {
     const n=await drain(env);
-    if(n<12) await delay(150);
+    if(n<12 && !stop) await waitForWork();
   } catch(err) {
     console.error('Dispatch retry',err);
     await delay(500);
   }
 }
 env.DB.close();
+parentPort.close();

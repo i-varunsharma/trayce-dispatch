@@ -52,6 +52,7 @@ async function route(req,env,ctx) {
     const [,id,action]=order;
     if(post && action==='status') {
       const result=await changeStatus(db,a,id,await json());
+      if(result.status==='READY') env.onReady?.();
       if(['READY','DELIVERED','CANCELLED'].includes(result.status)) wake();
       return response(result);
     }

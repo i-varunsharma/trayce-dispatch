@@ -10,13 +10,15 @@ const file=process.env.DB_FILE || 'data/trayce.sqlite';
 const env={JWT_SECRET,WEBHOOK_SECRET,EVAL_ENABLED,DB:connect(file,true)};
 let closing=false;
 const workers=new Set();
+// A hint after commit shortens idle latency. The queue survives a missed hint.
+env.onReady=()=>workers.values().next().value?.postMessage('ready');
 function spawn() {
   const worker=new Worker(new URL('./queue.js',import.meta.url),{
     workerData:{file,RADIUS_M,SURGE_RADIUS_M}
   });
   worker.on('error',console.error);
   workers.add(worker);
-  worker.on('exit',()=>{ workers.delete(worker); if(!closing) setTimeout(spawn,250); });
+  worker.on('exit',()=>{ workers.delete(worker); if(!closing) setTimeout(()=>{if(!closing) spawn();},250); });
   return worker;
 }
 for(let i=0;i<Number(process.env.QUEUE_WORKERS||1);i++) spawn();
