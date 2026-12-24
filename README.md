@@ -8,8 +8,9 @@ Trayce coordinates food delivery from checkout to live tracking. The challenge m
 flowchart LR
   Client[Customer, rider, restaurant] --> API[HTTP and JWT checks]
   Provider[Mock payment provider] --> HMAC[Raw body verification] --> API
-  API --> DB[(SQLite WAL, orders, offers and events)]
-  API -. READY hint .-> Worker[Dispatch thread]
+  API -->|Read snapshot| DB[(SQLite WAL, orders, offers and events)]
+  API --> Writer[API writer thread] -->|Committed writes| DB
+  API -. READY or slot released .-> Worker[Dispatch thread]
   Worker <-->|Durable due jobs and guarded writes| DB
   Worker -. Recovery notification .-> SSE[Tracking hub]
   API --> SSE
@@ -47,11 +48,12 @@ Use [the environment template](.env.example) for a manual setup. Local setup ena
 | Setting | Purpose |
 | --- | --- |
 | JWT_SECRET, WEBHOOK_SECRET | Required distinct values. Use a random JWT signing key of at least 32 characters and the exact mock provider secret |
-| HOST, PORT, DB_FILE | Local defaults 127.0.0.1, 3000 and data/trayce.sqlite. Railway uses 0.0.0.0, its supplied port and /data/trayce.sqlite on persistent storage |
+| HOST, PORT, DB_FILE | Local defaults 127.0.0.1, 3000 and data/trayce.sqlite. Explicit HOST wins. A Railway project, service or environment ID sets the default host to 0.0.0.0. A local PORT alone keeps loopback. Railway uses 0.0.0.0, its supplied port and /data/trayce.sqlite on persistent storage |
 | EVAL_ENABLED | Only the string true enables test actors. The factory never creates admins |
 | QUEUE_WORKERS | Default one. Zero is for manual worker tests and keeps readiness unhealthy |
 | RADIUS_M, SURGE_RADIUS_M | Normal 5,000 m. Setup sets surge to 8,000 m. Omitting surge keeps the normal radius |
 | GEMINI_API_KEY, GEMINI_MODEL | Optional key and model, default gemini-3.5-flash-lite. Leave the key blank to stay local |
+| GEMINI_TIMEOUT_MS | Total provider budget in milliseconds. Default 4000, range 100–8000 |
 
 The server applies numbered files in [drizzle](drizzle) once in a transaction before worker startup. The sequence creates the schema, adds payment reconciliation, adds event triggers, indexes due and assigned work, then indexes active load and admin ordering. Use SQLite-aware backups before upgrading a persistent database. Never edit already applied migrations.
 
@@ -89,7 +91,7 @@ Amounts must be positive numbers with at most two decimals, up to 10,000,000. An
 
 The first matching payment receipt returns 200 even after cancellation. In that case `paid` becomes true and the status stays `CANCELLED`. A second receipt returns 409. The local SQLite view `payment_reconciliation` lists paid cancellations for manual review, including the receipt ID, order ID, amount in minor units and time recorded. `LATE_PAYMENT` means cancellation committed first. `CANCELLED_AFTER_PAYMENT` means the payment committed first. Neither case starts dispatch or issues a refund.
 
-The server limits requests in one-minute windows per process. Evaluation allows 60 requests and webhooks allow 2,400 per direct socket peer. Forwarding headers do not select a bucket. A reverse proxy can therefore share one quota across clients. Authenticated calls allow 2,400 per actor with a separate 30-call support limit. Quota exhaustion returns 429.
+The server limits requests in one-minute windows per process. Evaluation allows 60 requests and webhooks allow 2,400 per direct socket peer. Forwarding headers do not select a bucket. A reverse proxy can therefore share one quota across clients. Authenticated calls allow 2,400 per actor with a separate 30-call support limit. Authenticated traffic also has a 60,000-request ceiling per direct peer per minute to bound rotating identities. Quota exhaustion returns 429. The first 10,000 distinct counters are exact. Later keys use a fixed-size conservative counting sketch. Collisions can reject a caller early under extreme load. New identities no longer fail simply because the exact table filled. No extra evaluation token is required.
 
 The error form is `{"error":{"code":"INVALID_INPUT","message":"..."}}`. Retrying an order with the same customer, key and payload returns the existing order. Reusing the key with different data returns 409.
 
@@ -107,9 +109,9 @@ SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending o
 
 ### Modules
 
-- local/server.js serves HTTP and starts local/queue.js in a worker thread. The HTTP status change commits READY and a due time in the same database row. A partial index on due_ms forms a durable queue. No rider selection runs in the local HTTP route.
+- local/server.js serves HTTP and starts local/queue.js in a worker thread. The HTTP status change commits READY and a due time in the same database row. A partial index on due_ms forms a durable queue. No rider selection runs in the local HTTP route. local/writer.js serializes API mutations on a dedicated thread with at most 1,024 outstanding messages. HTTP reads use a WAL snapshot. Waits for a competing writer or disk commit stay off the HTTP thread.
 - worker/dispatch.js selects a nearby online rider. Pending offers reserve capacity. A unique index prevents two live offers on an order. The acceptance transaction checks the database clock, current offer, rider freshness, order status and remaining capacity before assignment. Competing operations serialize under SQLite's write lock. Expired offers rotate to an untried rider first.
-- worker/actors.js replaces one location per rider. A latitude index narrows candidates and a 3D unit-sphere distance ranks them. Pings older than or equal to 60 seconds are excluded. The default radius is 5 km. Local setup allows up to 8 km for batches of at least ten due jobs.
+- worker/actors.js replaces one location per rider. A latitude index narrows candidates and a 3D unit-sphere distance ranks them. Pings older than or equal to 60 seconds are excluded. The default radius is 5 km. Local setup allows up to 8 km under supply pressure.
 - worker/tracking.js sends an immediate snapshot and shares refreshes across subscribers on committed changes. A five-second safety read covers missed notifications. Heartbeats run after 15 idle seconds. Expired credentials and terminal orders close the stream. A slow consumer retains only its latest pending update. Offline coordinates represent the last observation with online=false. ETA uses straight-line distances, a road-distance multiplier and assumed speed. It includes a pickup allowance and becomes unknown if the rider is stale. It does not use live traffic.
 - worker/support.js authorizes support requests, executes read-only functions and renders database facts. The optional provider never writes an answer to the customer.
 - This version uses a single persistent SQLite database with WAL, a local worker pool and per-process rate limits. It assumes a single host. A multi-host deployment would need coordinated storage, capacity checks, a shared limiter and push-based fan-out. The load test does not prove production scale.
@@ -118,11 +120,15 @@ SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending o
 
 The server authenticates the customer or admin and verifies order access before any external request. With a key, [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling) selects one parameterless function from get_order, get_tracking (including ETA), get_delay_evidence and get_order_history. The configurable [Flash-Lite model](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) receives only allowlisted question words. Names, addresses, payment records, order identifiers, tokens and coordinates are excluded from the request by design. Filtering can lose context.
 
-The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. Only completed tools appear in tool_calls. No model prose is rendered. The source field reports gemini or local. Missing credentials, a 2.5-second timeout, network failures and malformed provider replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. Local verification passed with three genuine Gemini function calls across English, Hindi and Hinglish, and a separate simulated outage. The standard test suite stays offline.
+The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. The selected_tool field identifies the chosen operation. tool_calls records the common get_order read and any additional executed operation. Common response fields are projected from that same row. No model prose is rendered. The source field reports gemini or local. A 502 or 504 without Retry-After can trigger one retry if at least 1.5 seconds remain in the same four-second default budget. Missing credentials, timeouts, provider errors and malformed replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. In the latest three live probes, English and Hindi used Gemini, while the Hinglish request timed out and fell back to verified local facts. The standard test suite stays offline.
 
 ### Dispatch preferences and limits
 
-A batch of at least ten due jobs permits the bounded surge radius. Expansion never outranks a nearer eligible rider on an initial offer. This is demand-based and capacity checks handle supply per rider. Among equally distant eligible riders with equal offer history, the worker prefers a capacity-two rider already awaiting pickup at the same restaurant if the two drop points are within 0.004 degrees in the coordinate plane. This bounds the additional straight-line leg to about 445 m. Orders remain independent. This tie-break does not optimize the whole route, estimate road detours or promise a shared delivery time. Fixed-window rate limits are described above.
+**Capacity release.** After delivery, cancellation, rider provisioning or reconnection, one worker gets a hint to reconsider up to 12 unreserved jobs, including future retries. An expired reservation also schedules a pass. Revocations requeue atomically. Early scans preserve the original retry deadline if nobody qualifies. Normal 1.5-second retries remain durable. Duplicate acceptance continues to return 409 so concurrent attempts have exactly one successful response.
+
+**Surge.** The worker samples up to 128 unreserved queued jobs, including sleeping retries, and counts demand per restaurant. If at least three are waiting and demand exceeds available normal-radius slots, it uses the configured surge radius for that shop in this batch. The estimate subtracts active assignments and unexpired reservations from online rider capacity. The worker recomputes pressure on the next batch and rechecks eligibility inside the write transaction.
+
+**Pairing.** A worker can sequence two same-restaurant pickups together if their ready times differ by at most 30 seconds and their drops are within 0.004 degrees in the coordinate plane. It also considers up to 24 current assignments or reservations. This bounds the extra straight-line drop leg to about 445 m. No order waits for a partner. The nearest eligible rider still wins each initial offer. The earlier equal-distance preference remains. Cancellation, pickup, payment and delivery remain independent. No road routing or detour-aware ETA is implied.
 
 ## Order history and delay evidence
 
@@ -178,16 +184,21 @@ npm run verify
 npm run benchmark -- 300 100 120
 npm run benchmark:sse
 npm run benchmark:geo
+npm run benchmark:lock
+npm run benchmark:capacity
+npm run benchmark:routes
 npm run smoke
 ```
 
-The first command includes tests, the idle queue, geo and SSE benchmarks, a one-minute real expiry and offline scenario, a capacity burst, dense and distributed fixtures and the full 300-order run. The other commands run individual checks. With no arguments, npm run benchmark launches 200 orders and 100 moving riders. These commands start isolated services or use private in-memory databases. The older npm run simulate command targets an already running service and cannot inspect its event history.
+The first command includes tests, the idle queue, geo, SSE, lock, capacity-release and route benchmarks, a one-minute real expiry and offline scenario, a capacity burst, dense and distributed fixtures and the full 300-order run. The other commands run individual checks. With no arguments, npm run benchmark launches 200 orders and 100 moving riders. These commands start isolated services or use private in-memory databases. The older npm run simulate command targets an already running service and cannot inspect its event history.
 
 ### Measured local results
 
-On macOS arm64 and Node 24.24.0, 75 tests passed, including all 52 baseline cases. With one worker, five restaurants, 100 moving riders and 25 tracking streams, all 300 orders reached READY within 119.607 seconds. The last delivery completed at 122.444 seconds. READY-to-offer p95 was 4 ms and READY-to-accept p95 was 798 ms. Event replay checked 2,400 committed events with zero duplicate assignments, capacity violations or database mismatches. Peak active load was two.
+The latest full verification passed 90/90 tests including all 75 original cases. A local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
 
-The five-rider capacity burst took 6.314 seconds at p95 to issue an offer. Location updates in the 300-order run reached 402 ms p99. The [full measurements](docs/PERFORMANCE.md) include tail latency, resource usage, separate SSE stress, 50,000 historical orders and the limits of these synthetic results. The local proxy test passed. Hosted latency, volume persistence and Gemini access from the deployment environment remain to be checked.
+READY-to-offer p50/p95/p99 was 1/7/7 ms. READY-to-accept p95 was 802 ms including the simulated rider polling cycle. Capacity release to offer p95 was 4 ms in a separate one-rider test. The surge fixture used two riders inside 5 km and one additional rider beyond 5 km, pairing six orders into three compatible pickups. Strict nearest-rider preference still applies.
+
+Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS rose from 103 to 154 MiB, and the five-rider capacity burst still took 5.841 seconds at p95 to issue an offer. See [measurements and limits](docs/PERFORMANCE.md) for the actual workloads and sample sizes. Verify the public proxy, persistent storage, resource limits and provider behavior after an authorized deployment.
 
 ## Deployment notes
 
