@@ -103,7 +103,7 @@ export function distribution(values) {
   if(!values.length) return null;
   values.sort((a,b)=>a-b);
   const percentile=p=>Number(values[Math.ceil(values.length*p)-1].toFixed(2));
-  return {p50:percentile(.50),p95:percentile(.95),p99:percentile(.99),max:percentile(1)};
+  return {n:values.length,p50:percentile(.50),p95:percentile(.95),p99:percentile(.99),max:percentile(1)};
 }
 
 export function audit(db) {
@@ -134,5 +134,6 @@ export function audit(db) {
     remaining_load:[...loads.values()].reduce((a,b)=>a+b,0),
     jobs:rows.filter(o=>o.due_ms!=null).length,pending:issued.filter(p=>p.state==='PENDING').length,
     ready_to_first_offer_ms:distribution(byOrder.filter(o=>o.firstOffer!=null).map(o=>o.firstOffer-o.ready)),
+    first_offer_to_accept_ms:distribution(byOrder.filter(o=>o.firstAccept!=null).map(o=>o.firstAccept-o.firstOffer)),
     ready_to_accept_ms:distribution(byOrder.filter(o=>o.firstAccept!=null).map(o=>o.firstAccept-o.ready))};
 }

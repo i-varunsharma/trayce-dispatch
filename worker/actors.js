@@ -33,10 +33,15 @@ export async function provision(env,body) {
   for(let i=0;i<jobs.length;i+=40) await env.DB.batch(jobs.slice(i,i+40));
   return out;
 }
-export async function ping(db,id,body) {
+export async function ping(db,id,body,onCapacity) {
   const p=coords(body);
-  const a=await one(db,`UPDATE actors SET lat=?,lng=?,x=?,y=?,z=?,seen_ms=max(${NOW},seen_ms+1)
-    WHERE id=? AND role='rider' RETURNING seen_ms`,p.lat,p.lng,...xyz(p),id);
+  // Read the prior timestamp within the same write. Ordinary pings send no hint.
+  const a=await one(db,`WITH prior AS MATERIALIZED (
+    SELECT id,seen_ms FROM actors WHERE id=? AND role='rider'
+  ) UPDATE actors SET lat=?,lng=?,x=?,y=?,z=?,seen_ms=max(${NOW},seen_ms+1)
+    WHERE id=(SELECT id FROM prior)
+    RETURNING seen_ms,(SELECT seen_ms FROM prior)<=${NOW}-60000 AS reconnected`,id,p.lat,p.lng,...xyz(p));
   check(a,404,'NOT_FOUND','Unknown rider');
+  if(a.reconnected) onCapacity?.();
   return {id,online:true,...p,seen_ms:a.seen_ms};
 }

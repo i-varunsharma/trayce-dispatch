@@ -5,11 +5,15 @@ import {delay} from '../worker/common.js';
 
 const env={...workerData, DB:connect(workerData.file)};
 env.onRecovered=ids=>parentPort.postMessage({ids});
+// Combine concurrent releases into one early check. Normal retries stay durable.
+let capacity=false;
+env.onExpired=()=>{ capacity=true; };
 let heartbeat=0;
 let stop=false;
 let resume;
 parentPort.on('message',message=>{
   if(message==='stop') stop=true;
+  if(message==='capacity') capacity=true;
   resume?.();
 });
 function waitForWork() {
@@ -24,12 +28,14 @@ function waitForWork() {
 }
 while(!stop) {
   try {
-    const n=await drain(env);
+    const expedite=capacity;
+    capacity=false;
+    const n=await drain(env,12,expedite);
     if(Date.now()-heartbeat>=1000) {
       heartbeat=Date.now();
       parentPort.postMessage({heartbeat});
     }
-    if(n<12 && !stop) await waitForWork();
+    if(n<12 && !stop && !capacity) await waitForWork();
     else await new Promise(resolve=>setImmediate(resolve));
   } catch(err) {
     console.error('Dispatch retry',err);

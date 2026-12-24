@@ -39,6 +39,7 @@ const streams=new Set();
 const workers=new Set();
 // A hint after commit shortens idle latency. The queue survives a missed hint.
 env.onReady=()=>workers.values().next().value?.postMessage('ready');
+env.onCapacity=()=>workers.values().next().value?.postMessage('capacity');
 env.workerReady=()=>!closing && [...workers].some(w=>Date.now()-w.heartbeat<10000);
 function spawn() {
   const worker=new Worker(new URL('./queue.js',import.meta.url),{

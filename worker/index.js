@@ -33,7 +33,9 @@ async function route(req,env,ctx) {
   if(post && path==='/api/eval/actors') {
     check(env.EVAL_ENABLED==='true',404,'NOT_FOUND','Evaluation disabled');
     limit('eval:'+peer,60);
-    return response(await provision(env,await json()),201);
+    const actors=await provision(env,await json());
+    if(actors.riders.length) env.onCapacity?.();
+    return response(actors,201);
   }
   if(post && path==='/api/payments/webhook') {
     limit('webhook:'+peer,2400);
@@ -61,6 +63,7 @@ async function route(req,env,ctx) {
       const result=await changeStatus(db,a,id,await json());
       env.hub?.refresh(id);
       if(result.status==='READY') env.onReady?.();
+      if(result.status==='DELIVERED' || result.status==='CANCELLED') env.onCapacity?.();
       if(['READY','DELIVERED','CANCELLED'].includes(result.status)) wake();
       return response(result);
     }
@@ -75,7 +78,7 @@ async function route(req,env,ctx) {
     const [,id,action,offer]=rider;
     riderOnly(a,id);
     if(post && action==='location' && !offer) {
-      const result=await ping(db,id,await json());
+      const result=await ping(db,id,await json(),env.onCapacity);
       env.hub?.ping(id);
       wake();
       return response(result);

@@ -51,42 +51,103 @@ async function recoverOffline(db,limit) {
   return stale.map(row=>row.id);
 }
 
-// Jobs live in the partial index on due_ms. Two consumers may read the same job.
-// The write transaction below checks due_ms again, so a stale read cannot issue a second offer.
-export async function drain(env, batchSize=12) {
+// Only queued jobs without reservations can run early. Reading the durable
+// deadline lets the write reject stale hints after another worker wins.
+const freeJob=`NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id
+  AND p.state='PENDING' AND p.expires_ms>${NOW})`;
+
+async function surgeShops(db,jobs,normal,surge) {
+  const active=new Set();
+  if(surge<=normal) return active;
+  // Sample the queue, including future retries. Keep supply probes per shop
+  // outside the write transaction. Only eligibility under the lock is final.
+  const demand=await rows(db,`SELECT o.restaurant_id FROM orders o INDEXED BY dispatch_jobs
+    WHERE o.due_ms IS NOT NULL AND ${freeJob} ORDER BY o.due_ms,o.id LIMIT 128`);
+  const counts=new Map();
+  for(const {restaurant_id:id} of demand) counts.set(id,(counts.get(id)??0)+1);
+  const band=normal/111000;
+  for(const shop of new Set(jobs.map(job=>job.restaurant_id))) {
+    const waiting=counts.get(shop)??0;
+    if(waiting<3) continue;
+    const {slots}=await one(db,`SELECT coalesce(sum(max(0,r.capacity-${activeLoad}-${held})),0) slots
+      FROM actors s JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
+      WHERE s.id=? AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?`,
+      band,band,shop,(2*Math.sin(normal/12742000))**2);
+    if(waiting>slots) active.add(shop);
+  }
+  return active;
+}
+
+function closeDrops(a,b) {
+  return a.restaurant_id===b.restaurant_id && a.ready_ms!=null && b.ready_ms!=null &&
+    Math.abs(a.ready_ms-b.ready_ms)<=30000 &&
+    (a.lat-b.lat)**2+(a.lng-b.lng)**2<=0.000016;
+}
+
+// Reorder only the current bounded batch. No job is withheld to form a pair.
+// Each individual INSERT still selects the nearest eligible rider under lock.
+async function groupPickups(db,jobs) {
+  if(jobs.length<2) return jobs;
+  const existing=await rows(db,`SELECT restaurant_id,lat,lng,ready_ms
+    FROM orders INDEXED BY ready_assignments WHERE status='READY' AND rider_id IS NOT NULL
+    UNION ALL SELECT o.restaurant_id,o.lat,o.lng,o.ready_ms FROM offers p INDEXED BY one_open
+      JOIN orders o ON o.id=p.order_id WHERE p.state='PENDING' AND p.expires_ms>${NOW}
+    LIMIT 24`);
+  const ordered=[];
+  while(jobs.length) {
+    const index=jobs.findIndex(job=>existing.some(other=>closeDrops(job,other)));
+    const [first]=jobs.splice(Math.max(0,index),1);
+    ordered.push(first);
+    if(index!==-1) continue;
+    const second=jobs.findIndex(job=>closeDrops(first,job));
+    if(second!==-1) ordered.push(...jobs.splice(second,1));
+  }
+  return ordered;
+}
+
+export async function drain(env,batchSize=12,expedite=false) {
   const db=env.DB;
   const recovered=await recoverOffline(db,batchSize);
   if(recovered) env.onRecovered?.(recovered);
-  const due=await rows(db,`SELECT id FROM orders WHERE due_ms<=${NOW} ORDER BY due_ms,id LIMIT ?`,batchSize);
-  if (!due.length) return 0;
+  const filter=expedite?`o.due_ms IS NOT NULL AND ${freeJob}`:`o.due_ms<=${NOW}`;
+  const candidates=await rows(db,`SELECT o.id,o.restaurant_id,o.lat,o.lng,o.ready_ms,o.due_ms
+    FROM orders o INDEXED BY dispatch_jobs WHERE ${filter}
+    ORDER BY o.due_ms,o.id LIMIT ?`,batchSize);
+  if(!candidates.length) return 0;
   const normal=Number(env.RADIUS_M||5000);
   const surge=Number(env.SURGE_RADIUS_M||normal);
-  const radius=due.length>=10 ? Math.max(normal,surge) : normal;
-  const threshold=(2*Math.sin(radius/12742000))**2;
+  const expanded=await surgeShops(db,candidates,normal,surge);
+  const due=await groupPickups(db,candidates);
   const tasks=[];
-  for(const {id} of due) {
+  for(const {id,restaurant_id,due_ms} of due) {
+    const radius=expanded.has(restaurant_id)?surge:normal;
+    const threshold=(2*Math.sin(radius/12742000))**2;
     tasks.push(
       sql(db,`UPDATE offers SET state='EXPIRED'
-        WHERE order_id=? AND state='PENDING' AND expires_ms<=${NOW}`,id),
+        WHERE order_id=? AND state='PENDING' AND expires_ms<=${NOW} RETURNING id`,id),
       // Latitude limits the index range. Squared 3D chord distance orders points
       // exactly as great-circle distance does, including across the date line.
       sql(db,`INSERT INTO offers(id,order_id,rider_id,state,created_ms,expires_ms,radius_m)
         SELECT ?,o.id,r.id,'PENDING',${NOW},${NOW}+30000,?
         FROM orders o JOIN actors s ON s.id=o.restaurant_id
         JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
-        WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms<=${NOW}
+        WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms=?
           AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?
           AND ${activeLoad}+${held}<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING')
         ORDER BY coalesce((SELECT max(prev.created_ms) FROM offers prev
           WHERE prev.order_id=o.id AND prev.rider_id=r.id),0), ${distance2}, ${compatible}, r.id LIMIT 1`,
-        uid(),radius,radius/111000,radius/111000,id,threshold),
+        uid(),radius,radius/111000,radius/111000,id,due_ms,threshold),
+      // With a future deadline only a successful INSERT can reschedule.
+      // Otherwise a duplicate hint would continually postpone the next retry.
       sql(db,`UPDATE orders SET due_ms=coalesce(
         (SELECT expires_ms FROM offers WHERE order_id=? AND state='PENDING'),${NOW}+1500)
-        WHERE id=? AND due_ms<=${NOW} AND status='READY' AND rider_id IS NULL`,id,id)
+        WHERE id=? AND due_ms=? AND (due_ms<=${NOW} OR changes()=1)
+          AND status='READY' AND rider_id IS NULL`,id,id,due_ms)
     );
   }
-  await db.batch(tasks);
+  const writes=await db.batch(tasks);
+  if(writes.some((write,i)=>i%3===0 && write.results.length)) env.onExpired?.();
   return due.length;
 }
 
