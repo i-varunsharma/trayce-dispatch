@@ -87,3 +87,35 @@ The memory run uses a fresh server for each case. Only this experiment enables f
 Every group recorded zero background snapshot reads over the 2.4-second idle interval and zero registered subscriptions after close. The separate regression suite checks repeated connects, backpressure coalescing, keepalive, token expiry, assignment replacement, ownership and local proxy behavior. These latencies use the server's state-change or GPS timestamp and the client's event read time on the same host.
 
 The wall-clock smoke run deliberately ignored the first offer. The client observed rotation 41 ms past the 30-second deadline and stale location 21 ms past the 60-second cutoff. Polling contributes to these offsets. Acceptance at the exact deadline was separately rejected with a controlled SQL clock. The assigned pre-pickup order moved to another rider while the picked-up order stayed with its original rider. One of ten concurrent accepts succeeded. The audit replayed 21 events across two deliveries with one expiry, one reassignment and zero overlaps, overloads, invalid transitions or row mismatches.
+
+## Audited local workloads · 24 December 2026
+
+The final simulator records the time of the last successful delivery response and includes the last resource sample in observed peaks. These runs used the code at `b4164a9`, one worker, five restaurants, capacity two, five-second rider ping scheduling and 25 order streams in each run. Submission time covers the last READY response. It includes creation, signed payment and restaurant acceptance. All times start after fixture provisioning. The queue peak is sampled about every 250 ms and includes outstanding offers.
+
+| Scenario | Orders / riders | Last READY s | Last delivery s | Offer p95 ms | Accept p95 ms | Sampled peak jobs | Delivered |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Evaluation | 300 / 100 | 119.607 | 122.444 | 4 | 798 | 3 | 300 |
+| Dense | 100 / 100 | 11.886 | 14.349 | 3 | 795 | 7 | 100 |
+| Distributed across five pickup areas | 100 / 100 | 11.885 | 14.425 | 2 | 779 | 7 | 100 |
+| Capacity burst | 30 / 5 | 0.974 | 10.019 | 6,314 | 6,865 | 23 | 30 |
+
+The burst deliberately supplies only ten simultaneous slots. The worker retries unavailable orders after 1.5 seconds. Queueing under saturation has a larger impact than the geography query. All four runs completed without a duplicate owner, capacity violation, event inconsistency, row mismatch, HTTP 429 or 5xx. All finished with no pending offer, queued job or active subscription.
+
+### Evaluation details
+
+300 orders were created, paid, accepted by restaurants, marked READY, offered, assigned, picked up and delivered. There were 300 offers and 2,500 location pings. Replay covered 2,400 events. Two riders peaked at one active order and thirteen peaked at two. The other 85 received no assignment. This reflects nearest-first selection in a cluster, with no fairness objective. No orders were left unassigned, expired or reassigned in this scenario. See the separate wall-clock case for those paths.
+
+| Latency in ms | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| READY to first offer | 2 | 4 | 7 | 22 |
+| READY to first acceptance | 410 | 798 | 808 | 989 |
+| Create order | 4.08 | 10.30 | 152.33 | 442.38 |
+| Rider location | 0.89 | 7.03 | 402.39 | 454.91 |
+| Health | 1.23 | 3.33 | 34.29 | 322.63 |
+| SSE changes during load | 1 | 3 | 4 | 5 |
+
+Offer and acceptance latencies use SQLite event timestamps. Riders poll offers at most 800 ms apart under normal conditions. HTTP timings are client round trips. Load-test SSE times exclude initial frames and use the newer of the order update and last rider observation. This can underestimate a status-only latency if a newer ping intervenes. See the separate subscriber tests for individual changes.
+
+Peak sampled server RSS was 166,608,896 bytes and peak main-thread heap usage was 68,760,824 bytes. Final RSS and heap were 108,265,472 and 35,063,432 bytes. CPU time was 15.49 process seconds. Event-loop delay was 14.98 ms p99 with a 342.62 ms maximum. The main DB was 1,310,720 bytes and the WAL reached 4,223,032 bytes. Logical page growth averaged 3,987 bytes per order, including riders, actors and indexes, excluding WAL. These snapshots are not a retention or provisioning forecast.
+
+The HTTP adapter now avoids allocating 64 KiB for every small request and avoids piping non-streaming responses through a second stream. A two-key cache avoids repeated imports of server signing keys. Location p95 was 82.75 ms in the earlier instrumented run and 7.03 ms in this run, but location p99 remained high. Order creation p95 changed from 10.68 to 10.30 ms. Host contention and pauses vary. These are whole-run observations and do not isolate a single cause. Profile synchronous SQLite waits, WAL checkpoints and garbage collection on the intended host before raising traffic.

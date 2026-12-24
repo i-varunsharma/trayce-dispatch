@@ -183,6 +183,12 @@ npm run smoke
 
 The first command includes tests, the idle queue, geo and SSE benchmarks, a one-minute real expiry and offline scenario, a capacity burst, dense and distributed fixtures and the full 300-order run. The other commands run individual checks. With no arguments, npm run benchmark launches 200 orders and 100 moving riders. These commands start isolated services or use private in-memory databases. The older npm run simulate command targets an already running service and cannot inspect its event history.
 
+### Measured local results
+
+On macOS arm64 and Node 24.24.0, 75 tests passed, including all 52 baseline cases. With one worker, five restaurants, 100 moving riders and 25 tracking streams, all 300 orders reached READY within 119.607 seconds. The last delivery completed at 122.444 seconds. READY-to-offer p95 was 4 ms and READY-to-accept p95 was 798 ms. Event replay checked 2,400 committed events with zero duplicate assignments, capacity violations or database mismatches. Peak active load was two.
+
+The five-rider capacity burst took 6.314 seconds at p95 to issue an offer. Location updates in the 300-order run reached 402 ms p99. The [full measurements](docs/PERFORMANCE.md) include tail latency, resource usage, separate SSE stress, 50,000 historical orders and the limits of these synthetic results. The local proxy test passed. Hosted latency, persistent storage and live Gemini remain to be checked.
+
 ## Deployment notes
 
 See [operator checklist](docs/LAUNCH.md) before connecting a host. See [Hinglish walkthrough](docs/WALKTHROUGH.md) for a first trace and review questions.
