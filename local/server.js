@@ -5,10 +5,12 @@ import {Readable} from 'node:stream';
 import {apiDatabase} from './writer.js';
 import {trackingHub} from '../worker/tracking.js';
 import {listenOptions} from './config.js';
+import {providerTimeout} from '../worker/gemini.js';
 import app from '../worker/index.js';
 
 const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
 if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET || JWT_SECRET===WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
+const GEMINI_TIMEOUT_MS=providerTimeout(process.env);
 const binding=listenOptions(process.env);
 const workerCount=Number(process.env.QUEUE_WORKERS??1);
 if(!Number.isSafeInteger(workerCount) || workerCount<0 || workerCount>32) throw Error('Invalid QUEUE_WORKERS');
@@ -22,7 +24,7 @@ const DB=apiDatabase(file,profiling,()=>{
   process.exitCode=1;
   stop();
 });
-const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,DB};
+const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,GEMINI_TIMEOUT_MS,EVAL_ENABLED,DB};
 // Optional measurements go only to the parent of an isolated benchmark process.
 const metrics={subscriptions:0,trackingReads:0};
 env.hub=trackingHub(env.DB,metrics);
