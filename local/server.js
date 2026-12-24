@@ -4,10 +4,12 @@ import {Worker} from 'node:worker_threads';
 import {Readable} from 'node:stream';
 import {connect} from './db.js';
 import {trackingHub} from '../worker/tracking.js';
+import {listenOptions} from './config.js';
 import app from '../worker/index.js';
 
 const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
 if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET || JWT_SECRET===WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
+const binding=listenOptions(process.env);
 const workerCount=Number(process.env.QUEUE_WORKERS??1);
 if(!Number.isSafeInteger(workerCount) || workerCount<0 || workerCount>32) throw Error('Invalid QUEUE_WORKERS');
 for(const radius of [RADIUS_M,SURGE_RADIUS_M]) {
@@ -81,7 +83,7 @@ const server=http.createServer(async(req,res)=>{
     res.end(JSON.stringify({error:{code:'BAD_REQUEST',message:'Invalid HTTP request'}}));
   }
 });
-server.listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1',()=>{
+server.listen(binding,()=>{
   console.log('Trayce listening on port '+server.address().port);
   process.send?.({port:server.address().port});
 });

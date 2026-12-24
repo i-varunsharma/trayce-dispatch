@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {check, HttpError} from './common.js';
 
 const utf8 = new TextEncoder();
@@ -61,16 +62,38 @@ export async function verifyWebhook(secret,signature,raw) {
   const sig=Uint8Array.from(m[2].match(/../g), b=>parseInt(b,16));
   check(await crypto.subtle.verify('HMAC',await key(secret),sig,data),401,'INVALID_SIGNATURE','Invalid signature');
 }
-// Fixed one-minute windows per process. Do not evict live limits under key churn.
-const buckets=new Map();
-let currentMinute;
+// Fixed windows. Preserve active counters even during identity churn. Beyond
+// the exact table, conservative count-min updates can overcount on collisions,
+// but never forget a request or invalidate the entire window.
+const exact=new Map();
+const width=32768;
+const depth=8;
+const overflow=new Uint16Array(depth*width);
+let minute;
+export function limiterStats() {
+  return {exact:exact.size,overflowBytes:overflow.byteLength};
+}
 export function limit(id,max) {
-  const minute=Math.floor(Date.now()/60000);
-  if(minute!==currentMinute) {
-    buckets.clear();
-    currentMinute=minute;
+  const window=Math.floor(Date.now()/60000);
+  if(minute!==window) {
+    exact.clear();
+    overflow.fill(0);
+    minute=window;
   }
-  const count=buckets.get(id)??0;
-  check(count<max && (count>0 || buckets.size<10000),429,'RATE_LIMITED','Try again next minute');
-  buckets.set(id,count+1);
+  const allowed=count=>check(count<max,429,'RATE_LIMITED','Try again next minute');
+  if(exact.size<10000 || exact.has(id)) {
+    const count=exact.get(id)??0;
+    allowed(count);
+    exact.set(id,count+1);
+    return;
+  }
+  const hash=createHash('sha256').update(id).digest();
+  const slots=Array.from({length:depth},(_,i)=>i*width+hash.readUInt16LE(i*2)%width);
+  const count=Math.min(...slots.map(i=>overflow[i]));
+  allowed(count);
+  for(const i of slots) if(overflow[i]===count) overflow[i]++;
+}
+export function admitActor(peer,subject) {
+  limit('requests:'+subject,2400);
+  limit('transport:'+peer,60000);
 }

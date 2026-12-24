@@ -1,5 +1,5 @@
 import {HttpError,check,one,readBody,parseBody,response} from './common.js';
-import {allow,authenticate,verifyWebhook,riderOnly,limit} from './auth.js';
+import {allow,authenticate,verifyWebhook,riderOnly,limit,admitActor} from './auth.js';
 import {ping,provision} from './actors.js';
 import {createOrder,pay,changeStatus} from './orders.js';
 import {offersFor,accept,background} from './dispatch.js';
@@ -44,7 +44,7 @@ async function route(req,env,ctx) {
     return response(payment);
   }
   const a=await authenticate(req,env.JWT_SECRET);
-  limit('requests:'+a.sub,2400);
+  admitActor(peer,a.sub);
   if(post && path==='/api/orders') {
     const r=await createOrder(db,a,await json(),req.headers.get('idempotency-key'));
     return response(r.order,r.created?201:200);
