@@ -118,7 +118,7 @@ SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending o
 
 The server authenticates the customer or admin and verifies order access before any external request. With a key, [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling) selects one parameterless function from get_order, get_tracking (including ETA), get_delay_evidence and get_order_history. The configurable [Flash-Lite model](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) receives only allowlisted question words. Names, addresses, payment records, order identifiers, tokens and coordinates are excluded from the request by design. Filtering can lose context.
 
-The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. Only completed tools appear in tool_calls. No model prose is rendered. The source field reports gemini or local. Missing credentials, a 2.5-second timeout, network failures and malformed provider replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. Mock integration passed locally. Real provider access still needs verification.
+The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. Only completed tools appear in tool_calls. No model prose is rendered. The source field reports gemini or local. Missing credentials, a 2.5-second timeout, network failures and malformed provider replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. Local verification passed with three genuine Gemini function calls across English, Hindi and Hinglish, and a separate simulated outage. The standard test suite stays offline.
 
 ### Dispatch preferences and limits
 
@@ -187,7 +187,7 @@ The first command includes tests, the idle queue, geo and SSE benchmarks, a one-
 
 On macOS arm64 and Node 24.24.0, 75 tests passed, including all 52 baseline cases. With one worker, five restaurants, 100 moving riders and 25 tracking streams, all 300 orders reached READY within 119.607 seconds. The last delivery completed at 122.444 seconds. READY-to-offer p95 was 4 ms and READY-to-accept p95 was 798 ms. Event replay checked 2,400 committed events with zero duplicate assignments, capacity violations or database mismatches. Peak active load was two.
 
-The five-rider capacity burst took 6.314 seconds at p95 to issue an offer. Location updates in the 300-order run reached 402 ms p99. The [full measurements](docs/PERFORMANCE.md) include tail latency, resource usage, separate SSE stress, 50,000 historical orders and the limits of these synthetic results. The local proxy test passed. Hosted latency, persistent storage and live Gemini remain to be checked.
+The five-rider capacity burst took 6.314 seconds at p95 to issue an offer. Location updates in the 300-order run reached 402 ms p99. The [full measurements](docs/PERFORMANCE.md) include tail latency, resource usage, separate SSE stress, 50,000 historical orders and the limits of these synthetic results. The local proxy test passed. Hosted latency, volume persistence and Gemini access from the deployment environment remain to be checked.
 
 ## Deployment notes
 
