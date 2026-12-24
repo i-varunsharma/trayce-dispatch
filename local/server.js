@@ -2,7 +2,7 @@ import {monitorEventLoopDelay} from 'node:perf_hooks';
 import http from 'node:http';
 import {Worker} from 'node:worker_threads';
 import {Readable} from 'node:stream';
-import {connect} from './db.js';
+import {apiDatabase} from './writer.js';
 import {trackingHub} from '../worker/tracking.js';
 import {listenOptions} from './config.js';
 import app from '../worker/index.js';
@@ -17,19 +17,25 @@ for(const radius of [RADIUS_M,SURGE_RADIUS_M]) {
     throw Error('Invalid dispatch radius');
 }
 const file=process.env.DB_FILE || 'data/trayce.sqlite';
-const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,DB:connect(file,true)};
+const profiling=process.send && process.env.BENCHMARK==='true';
+const DB=apiDatabase(file,profiling,()=>{
+  process.exitCode=1;
+  stop();
+});
+const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,DB};
 // Optional measurements go only to the parent of an isolated benchmark process.
 const metrics={subscriptions:0,trackingReads:0};
 env.hub=trackingHub(env.DB,metrics);
-if(process.send && process.env.BENCHMARK==='true') {
+if(profiling) {
   const loop=monitorEventLoopDelay({resolution:10});
   loop.enable();
   const cpu=process.cpuUsage();
-  process.on('message',msg=>{
+  process.on('message',async msg=>{
     if(msg!=='metrics') return;
     if(process.env.MEMORY_PROBE==='true') global.gc();
     const {rss,heapUsed}=process.memoryUsage(),used=process.cpuUsage(cpu);
-    process.send({...metrics,rss,heapUsed,cpu_ms:(used.user+used.system)/1000,
+    const timings=await DB.timings();
+    process.send({...metrics,timings,rss,heapUsed,cpu_ms:(used.user+used.system)/1000,
       loop_p99_ms:loop.percentile(99)/1e6,loop_max_ms:loop.max/1e6});
   });
   process.channel.unref();
@@ -40,12 +46,13 @@ const workers=new Set();
 // A hint after commit shortens idle latency. The queue survives a missed hint.
 env.onReady=()=>workers.values().next().value?.postMessage('ready');
 env.onCapacity=()=>workers.values().next().value?.postMessage('capacity');
-env.workerReady=()=>!closing && [...workers].some(w=>Date.now()-w.heartbeat<10000);
+env.workerReady=()=>!closing && DB.ready() && [...workers].some(w=>Date.now()-w.heartbeat<10000);
 function spawn() {
   const worker=new Worker(new URL('./queue.js',import.meta.url),{
-    workerData:{file,RADIUS_M,SURGE_RADIUS_M}
+    workerData:{file,RADIUS_M,SURGE_RADIUS_M,profiling},env:{}
   });
-  worker.on('message',({heartbeat,ids})=>{
+  worker.on('message',({heartbeat,ids,dispatch})=>{
+    if(dispatch) metrics.dispatch=dispatch;
     if(heartbeat) worker.heartbeat=heartbeat;
     if(ids) for(const id of ids) env.hub.refresh(id);
   });

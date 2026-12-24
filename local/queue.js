@@ -8,6 +8,7 @@ env.onRecovered=ids=>parentPort.postMessage({ids});
 // Combine concurrent releases into one early check. Normal retries stay durable.
 let capacity=false;
 env.onExpired=()=>{ capacity=true; };
+const dispatch={batches:0,jobs:0,total_ms:0,max_ms:0};
 let heartbeat=0;
 let stop=false;
 let resume;
@@ -30,7 +31,16 @@ while(!stop) {
   try {
     const expedite=capacity;
     capacity=false;
+    const started=performance.now();
     const n=await drain(env,12,expedite);
+    if(n && workerData.profiling) {
+      const ms=performance.now()-started;
+      dispatch.batches++;
+      dispatch.jobs+=n;
+      dispatch.total_ms+=ms;
+      dispatch.max_ms=Math.max(dispatch.max_ms,ms);
+      parentPort.postMessage({dispatch});
+    }
     if(Date.now()-heartbeat>=1000) {
       heartbeat=Date.now();
       parentPort.postMessage({heartbeat});

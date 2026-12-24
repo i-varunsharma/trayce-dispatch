@@ -43,3 +43,22 @@ test('binding honors explicit host, detects Railway and keeps PORT-only developm
   for(const PORT of ['65536','-1','7.5','abc','','  ']) assert.throws(()=>listenOptions({PORT}),/PORT/);
   for(const HOST of ['','  ','http://localhost','a:3000']) assert.throws(()=>listenOptions({HOST}),/HOST/);
 });
+
+test('health reads remain responsive while GPS waits for a write lock, then commit is visible',async t=>{
+  const c=await setup(t,{QUEUE_WORKERS:'1'});
+  const {riders:[r]}=await c.actors(1);
+  const {until,sleep}=await import('../scripts/client.js');
+  await until(async()=>(await fetch(c.base+'/health')).ok);
+  c.db.prepare('BEGIN IMMEDIATE').all();
+  let completed=false;
+  const update=c.ping(r,{...near,lat:near.lat+.1}).then(p=>{completed=true;return p;});
+  try {
+    await sleep(40);
+    const response=await fetch(c.base+'/health',{signal:AbortSignal.timeout(1500)});
+    assert.ok(response.ok);
+    assert.equal(completed,false);
+  } finally {c.db.prepare('COMMIT').all();}
+  const point=await update;
+  assert.equal(c.db.prepare('SELECT lat FROM actors WHERE id=?').bind(r.id).first().lat,point.lat);
+  assert.equal(c.db.prepare('PRAGMA integrity_check').first().integrity_check,'ok');
+});
