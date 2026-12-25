@@ -34,7 +34,10 @@ export async function selectTool(env,question,started=performance.now()) {
   if(!key) return null;
   const model=env.GEMINI_MODEL||'gemini-3.5-flash-lite';
   if(!/^[a-z0-9.-]{1,80}$/i.test(model)) return null;
-  const words=question.toLowerCase().match(/[\p{L}\p{M}]+/gu)??[];
+  // Drop every token with a digit first. The letters inside an order ID can
+  // otherwise look like a safe word, for example the aa in 12aa.
+  const plain=question.toLowerCase().split(/\s+/).filter(token=>!/\p{Nd}/u.test(token)).join(' ');
+  const words=plain.match(/[\p{L}\p{M}]+/gu)??[];
   const text=words.filter(w=>safeWords.has(w)).join(' ');
   if(!text) return null;
   const names=Object.keys(descriptions);

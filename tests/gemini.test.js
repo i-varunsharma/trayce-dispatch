@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {setup} from './helpers.js';
 import app from '../worker/index.js';
 import {ask} from '../worker/support.js';
+import {selectTool} from '../worker/gemini.js';
 
 const choice=(name,args={})=>Response.json({candidates:[{content:{parts:[{functionCall:{name,args}}]}}]});
 test('authorized Gemini selects actual tools, sees no order details and reads committed changes',async t=>{
@@ -30,6 +31,20 @@ test('authorized Gemini selects actual tools, sees no order details and reads co
   assert.equal(result.status,'CANCELLED');
   assert.match(result.answer,/ORDER_CANCELLED, ORDER_PLACED/);
   assert.equal(result.tool_calls[1],'get_order_history');
+});
+
+test('no letters from an order ID reach Gemini',async t=>{
+  // The group 12aa holds the letters aa, which the word list accepts as Hinglish.
+  const id='3f2b1c4d-12aa-4c5e-8f90-1234567890ab';
+  const sent=[];
+  t.mock.method(globalThis,'fetch',async(_,opts)=>{
+    sent.push(JSON.parse(opts.body).contents[0].parts[0].text);
+    return choice('get_order_history');
+  });
+  const env={GEMINI_API_KEY:randomUUID()};
+  assert.equal(await selectTool(env,'Order history '+id),'get_order_history');
+  assert.equal(await selectTool(env,id),null);
+  assert.deepEqual(sent,['order history']);
 });
 
 test('failed, unsafe, malformed and empty Gemini replies all use local evidence',async t=>{
