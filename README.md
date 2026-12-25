@@ -211,4 +211,9 @@ Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS
 
 ## Deployment notes
 
-See [operator checklist](docs/LAUNCH.md) before connecting a host. See [Hinglish walkthrough](docs/WALKTHROUGH.md) for a first trace and review questions.
+See [operator checklist](docs/LAUNCH.md) before connecting a host.
+
+## AI use
+
+Built with AI coding assistants (Codex and Claude Code). Design decisions,
+trade-offs and known limits are documented in this README and docs/PERFORMANCE.md.
