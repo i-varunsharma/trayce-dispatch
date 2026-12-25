@@ -1,1 +1,0 @@
-Read AGENTS.md for this repository's shared working agreement and HANDOFF.md for progress. Check git status, staged changes and relevant untracked files. In a review, give reproducible findings and suggested tests without editing. A connected deployment tool is not an instruction to deploy.
