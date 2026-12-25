@@ -41,10 +41,10 @@ operation('post','/api/eval/actors','Create test actors','Evaluation only. Token
   {public:true,created:true,errors:[404],body:object({riders:count,restaurants:count,customers:count,near:point,
     rider_capacity:{...integer,minimum:1,maximum:10,default:2}},['riders','restaurants','customers','near']),
     example:{riders:2,restaurants:1,customers:1,near:samplePoint,rider_capacity:2}});
-operation('post','/api/orders','Place order','Customer. Supply a total or fully priced items. A supplied total must match fully priced items. A retry with the same key and payload returns 200. A different payload returns 409.',receipt,
+operation('post','/api/orders','Place order','Customer. Supply a total or fully priced items. A supplied total may exceed the item sum for fees and tax, but not fall below it. Address text is accepted but not geocoded or stored. Without delivery_location the customer location is used. Coordinates also accept latitude and longitude. A retry with the same key and payload returns 200. A different payload returns 409.',receipt,
   {created:true,retry:true,errors:[409],header:'Idempotency-Key',body:{...object({restaurant_id:string,total:money,
     items:{...array(object({name:string,price:money,quantity:{...integer,minimum:1,maximum:1000,default:1}},['name'])),
-      minItems:1,maxItems:100},delivery_location:point},['restaurant_id']),
+      minItems:1,maxItems:100},delivery_location:point,delivery_address:{oneOf:[string,point]}},['restaurant_id']),
     anyOf:[{required:['total']},{required:['items'],properties:{items:{type:'array',items:{type:'object',required:['price']}}}}]},
     example:{restaurant_id:'RESTAURANT_ID',items:[{name:'Thali',quantity:1,price:180}],delivery_location:samplePoint}});
 operation('post','/api/payments/webhook','Confirm payment','Provider. X-Signature is t=UNIX_SECONDS,v1=HEX_HMAC_SHA256(t + dot + raw body). Five-minute tolerance. The first matching receipt is recorded even after cancellation. A late receipt returns 200 with paid=true and status=CANCELLED for reconciliation. Replays or a second payment return 409. 2400 requests per minute per direct peer.',
@@ -57,7 +57,7 @@ operation('post','/api/riders/{id}/location','Send GPS ping','Rider. Every five 
 operation('get','/api/riders/{id}/offers','List live offers','Rider. Each offer expires in 30 seconds.',object({offers:array(object({offer_id:string,order_id:string,expires_ms:integer,radius_m:integer}))}));
 operation('post','/api/riders/{id}/offers/{offerId}/accept','Accept offer','Rider. Send an empty body or a JSON object. Expired, full, offline and duplicate accepts return 409.',receipt,{errors:[409]});
 operation('get','/api/orders/{id}','Get order','Order participants or admin. ETA in seconds and ISO time. Null if unknown.',receipt);
-operation('get','/api/orders/{id}/track','Live tracking','Customer or admin. SSE event order contains the current JSON snapshot. Reconnect for latest state. Streams close on terminal status or token expiry. Stale rider coordinates are last known only, with online=false and no ETA.',string,{sse:true});
+operation('get','/api/orders/{id}/track','Live tracking','Customer or admin. Each default SSE message event (onmessage) contains the current JSON snapshot. Reconnect for latest state. Streams close on terminal status or token expiry. Stale rider coordinates are last known only, with online=false and no ETA.',string,{sse:true});
 operation('post','/api/support/ask','Order support','Customer or admin. Returns verified order facts and operational timing. Tool selection uses Gemini when configured with local fallback. Only authorized database facts are rendered. A threshold is not a promised delivery deadline.',
   object({answer:string,status:string,order_id:string,intent:string,selected_tool:string,source:{type:'string',enum:['gemini','local']},eta_seconds:{...integer,nullable:true},location:{...point,nullable:true},tool_calls:array(string),...delayFields},['answer','status','delay_reason','tool_calls']),
   {errors:[503],body:object({order_id:string,question:string}),example:{order_id:'ORDER_ID',question:'Why is my order late?'}});

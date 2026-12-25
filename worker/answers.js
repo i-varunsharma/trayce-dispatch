@@ -5,6 +5,7 @@ const stages={
   AWAITING_RESTAURANT:['Payment received. The restaurant has yet to accept your order.', 'Payment mil gayi hai. Restaurant ka confirmation baaki hai.', 'पेमेंट मिल गई है। रेस्टोरेंट की मंज़ूरी का इंतज़ार है।'],
   PREPARING:['The restaurant is preparing your food.', 'Restaurant aapka khana bana raha hai.', 'रेस्टोरेंट आपका खाना तैयार कर रहा है।'],
   AWAITING_RIDER:['Your food is ready. We’re looking for a delivery rider.', 'Aapka khana ready hai. Abhi delivery rider assign hona baaki hai.', 'आपका खाना तैयार है। अभी डिलीवरी राइडर असाइन होना बाकी है।'],
+  NO_RIDER_FOUND:['Your food is ready, but no rider was found. This order needs manual help.', 'Aapka khana ready hai, lekin koi rider nahi mila. Is order ko manual help chahiye.', 'आपका खाना तैयार है, लेकिन कोई राइडर नहीं मिला। इस ऑर्डर को मैन्युअल मदद चाहिए।'],
   AWAITING_PICKUP:['A rider is assigned and pickup is pending.', 'Rider assign ho gaya hai. Pickup baaki hai.', 'राइडर असाइन हो गया है। अभी खाना उठाना बाकी है।'],
   IN_TRANSIT:['Your rider has picked up your food.', 'Rider ne aapka khana pick up kar liya hai.', 'राइडर ने आपका खाना ले लिया है।'],
   CANCELLED:['Your order was cancelled.', 'Aapka order cancel ho gaya hai.', 'आपका ऑर्डर रद्द हो गया है।'],
@@ -16,7 +17,7 @@ function language(question) {
   return /\b(mera|meri|kab|kyu|kyun|kahan|kaha|hai|der|khana|aayega|hua|batao)\b/i.test(question)?1:0;
 }
 
-export function answer(question,status,d,tracking,intent,history) {
+export function answer(question,status,d,tracking,intent,history,gaveUp=false) {
   const lang=language(question);
   const text=(en,mixed,hi)=>[en,mixed,hi][lang];
   const duration=seconds=>{
@@ -25,7 +26,7 @@ export function answer(question,status,d,tracking,intent,history) {
     return [min?min+' '+m:'',sec||!min?sec+' '+s:''].filter(Boolean).join(' ');
   };
   const closed=d.stage==='CLOSED';
-  const parts=[stages[closed?status:d.stage][lang]];
+  const parts=[stages[closed?status:gaveUp?'NO_RIDER_FOUND':d.stage][lang]];
   if(lang===0 || status==='PLACED') parts.push('('+status+')');
   if(!closed) {
     if(d.stage==='PREPARING' && d.stage_age_seconds!=null) {
@@ -34,7 +35,7 @@ export function answer(question,status,d,tracking,intent,history) {
     }
     if(d.assignment_wait_seconds!=null) {
       const t=duration(d.assignment_wait_seconds);
-      parts.push(text('The current rider search has taken '+t+'.','Rider ki talaash ko '+t+' hue hain.','राइडर की तलाश को '+t+' हुए हैं।'));
+      if(!gaveUp) parts.push(text('The current rider search has taken '+t+'.','Rider ki talaash ko '+t+' hue hain.','राइडर की तलाश को '+t+' हुए हैं।'));
       if(intent==='delay' && d.food_ready_seconds!=null && d.food_ready_seconds>d.assignment_wait_seconds) {
         const ready=duration(d.food_ready_seconds);
         parts.push(text('Your food has been ready for '+ready+'.','Khana '+ready+' se ready hai.','खाना '+ready+' से तैयार है।'));
@@ -60,7 +61,7 @@ export function answer(question,status,d,tracking,intent,history) {
     if(intent==='delay') {
       if(d.is_delayed===null) parts.push(text('Timing information is incomplete.','Time ki jaankari adhoori hai.','समय की जानकारी अधूरी है।'));
       else if(d.is_delayed) parts.push(text('This step needs attention. The cause is unconfirmed.','Is step mein deri ki wajah confirm nahi hui hai.','देरी का कारण अभी पता नहीं है।'));
-      else parts.push(text('This step is within its usual time limit.','Ye step abhi normal time limit mein hai.','यह चरण अभी सामान्य समय सीमा में है।'));
+      else if(!gaveUp) parts.push(text('This step is within its usual time limit.','Ye step abhi normal time limit mein hai.','यह चरण अभी सामान्य समय सीमा में है।'));
     }
   }
   if(history) parts.push(history.length?'Recent events, newest first: '+history.join(', ')+'.':'No events recorded.');

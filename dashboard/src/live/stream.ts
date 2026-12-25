@@ -95,7 +95,8 @@ export function followOrder(options: StreamOptions): () => void {
       if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream'))
         throw new InvalidResponseError('not an event stream');
       const parser = new SseParser(({ event, data }) => {
-        if (event !== 'order' || stopped) return;
+        // Unnamed frames arrive as "message". Older backends named them "order".
+        if ((event !== 'message' && event !== 'order') || stopped) return;
         let snapshot: OrderSnapshot;
         try {
           snapshot = parseOrder(JSON.parse(data));

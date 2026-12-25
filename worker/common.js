@@ -19,10 +19,20 @@ export function str(value,key,n=128) {
   valid(typeof value==='string' && value.trim().length>0 && value.length<=n, 'Invalid '+key);
   return value;
 }
+// Accept existing aliases, but never silently discard null or conflicting values.
+export function field(obj,name,alias,fallback) {
+  if(Object.hasOwn(obj,name)) {
+    valid(!Object.hasOwn(obj,alias) || obj[name]===obj[alias],'Conflicting '+name);
+    return obj[name];
+  }
+  return Object.hasOwn(obj,alias)?obj[alias]:fallback;
+}
 export function coords(p) {
-  valid(p && Number.isFinite(p.lat) && Math.abs(p.lat)<=90 &&
-    Number.isFinite(p.lng) && Math.abs(p.lng)<=180, 'Expected valid lat and lng');
-  return {lat:p.lat,lng:p.lng};
+  valid(p,'Expected valid lat and lng');
+  const lat=field(p,'lat','latitude'),lng=field(p,'lng','longitude');
+  valid(Number.isFinite(lat) && Math.abs(lat)<=90 &&
+    Number.isFinite(lng) && Math.abs(lng)<=180, 'Expected valid lat and lng');
+  return {lat,lng};
 }
 export function xyz({lat,lng}) {
   const a=lat*Math.PI/180, b=lng*Math.PI/180;

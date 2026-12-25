@@ -60,9 +60,11 @@ export async function ask(db,a,b,env={}) {
     const tracking=requested==='get_tracking'?evidence:trackingFields(order);
     const assessment=requested==='get_delay_evidence'?evidence:classifyDelay(order);
     const history=requested==='get_order_history'?evidence:null;
+    // Only a search the dispatcher ended has a null due time in this state.
+    const gaveUp=order.status==='READY' && !order.rider_id && order.due_ms===null;
     return {order_id:id,intent,status:order.status,...assessment,...tracking,
       tool_calls:calls,selected_tool:requested,source:selected?'gemini':'local',
-      answer:answer(question,order.status,assessment,tracking,intent,history)};
+      answer:answer(question,order.status,assessment,tracking,intent,history,gaveUp)};
   } catch(err) {
     if(err instanceof HttpError) throw err;
     throw new HttpError(503,'SUPPORT_UNAVAILABLE','Order evidence is unavailable');

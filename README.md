@@ -56,6 +56,7 @@ Use [the environment template](.env.example) for a manual setup. Local setup ena
 | EVAL_ENABLED | Only the string true enables test actors. The factory never creates admins |
 | QUEUE_WORKERS | Default one. Zero is for manual worker tests and keeps readiness unhealthy |
 | RADIUS_M, SURGE_RADIUS_M | Normal 5,000 m. Setup sets surge to 8,000 m. Omitting surge keeps the normal radius |
+| DISPATCH_GIVE_UP_SECONDS | Default 300. Positive whole seconds before the queue stops looking for a rider. Invalid values fail startup |
 | GEMINI_API_KEY, GEMINI_MODEL | Optional key and model, default gemini-3.5-flash-lite. Leave the key blank to stay local |
 | GEMINI_TIMEOUT_MS | Total provider budget in milliseconds. Default 4000, range 100–8000 |
 
@@ -68,14 +69,14 @@ The test factory is enabled by local setup. It mints 24-hour bearer JWTs. Copy t
 | Method | Path | Behavior |
 | --- | --- | --- |
 | POST | /api/eval/actors | Test fixture only. Provide riders, restaurants, customers, near with lat and lng, and rider_capacity. |
-| POST | /api/orders | Customer JWT plus Idempotency-Key. Supply restaurant_id and either total or priced items. Optional delivery_location defaults to customer coordinates. |
+| POST | /api/orders | Customer JWT plus Idempotency-Key. Supply restaurant_id and either total or priced items. Optional delivery_location defaults to customer coordinates. delivery_address may be plain text. |
 | POST | /api/payments/webhook | Provider signature over exact request bytes. A success marks the order paid. |
 | POST | /api/orders/{id}/status | Restaurant accepts paid orders and marks them READY. Assigned rider moves to PICKED_UP and DELIVERED. Admin can intervene. |
 | POST | /api/riders/{id}/location | Own rider JWT, numeric lat and lng every five seconds. |
 | GET | /api/riders/{id}/offers | Own rider JWT. Active offers have offer_id, order_id and expires_ms. |
 | POST | /api/riders/{id}/offers/{offerId}/accept | Own rider JWT. Atomic acceptance, HTTP 409 when invalidated. |
 | GET | /api/orders/{id} | Customer, assigned rider, restaurant or admin. Includes status, total, location and ETA when available. |
-| GET | /api/orders/{id}/track | Customer or admin. Server-sent events, one current JSON snapshot per order event. |
+| GET | /api/orders/{id}/track | Customer or admin. Server-sent events. Each default message event (onmessage) carries one current JSON snapshot. |
 | POST | /api/support/ask | Customer or admin. Supply order_id and question. |
 | GET | /api/admin/delays | Up to 200 active orders with operational delay categories. Mint a local development admin token with npm run token. |
 
@@ -89,9 +90,11 @@ Start with POST /api/eval/actors and then POST /api/orders. Example bodies in th
 {"restaurant_id":"REPLACE_WITH_RESTAURANT_ID","items":[{"name":"Thali","quantity":1,"price":180}],"delivery_location":{"lat":28.63,"lng":77.22}}
 ```
 
+Coordinates accept latitude and longitude as aliases of lat and lng. Conflicting values return 400. A delivery_address can be coordinates or non-empty text. Text is not geocoded or stored, so without delivery_location the order uses the customer's coordinates.
+
 The payment event contains id, type payment.succeeded and data containing order_id and amount in the same units as the returned total. Send X-Signature as t=TIMESTAMP,v1=HEX where HEX is HMAC-SHA256 with WEBHOOK_SECRET over the timestamp in Unix seconds followed by a dot and the original body. See scripts/client.js for an independent Node implementation. The allowed clock skew is five minutes. Duplicate events are rejected with 409. Customer cancellation is allowed while PLACED or ACCEPTED. Restaurant and admin may also cancel READY before pickup. No refund integration is included.
 
-Amounts must be positive numbers with at most two decimals, up to 10,000,000. An order accepts 1–100 items when supplied and 1–1,000 units per item. With all prices present, the supplied total must match the sum. With partial prices, the total must cover the priced subtotal. A valid signature with an unknown order returns 404 and a mismatched amount returns 422.
+Amounts must be positive numbers with at most two decimals, up to 10,000,000. An order accepts 1–100 items when supplied and 1–1,000 units per item. A supplied total may exceed the sum of the priced items, for fees and tax, but never fall below it. The payment must equal the order total exactly. Without a total, every item needs a price and the total is their sum. A valid signature with an unknown order returns 404 and a mismatched amount returns 422.
 
 The first matching payment receipt returns 200 even after cancellation. In that case `paid` becomes true and the status stays `CANCELLED`. A second receipt returns 409. The local SQLite view `payment_reconciliation` lists paid cancellations for manual review, including the receipt ID, order ID, amount in minor units and time recorded. `LATE_PAYMENT` means cancellation committed first. `CANCELLED_AFTER_PAYMENT` means the payment committed first. Neither case starts dispatch or issues a refund.
 
@@ -110,6 +113,8 @@ curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" "http://127.0.0.1:3000/api/or
 A customer creates PLACED with an idempotency key scoped to that customer. A matching receipt sets paid. The restaurant advances PLACED → ACCEPTED → READY. A rider accepts an offer while status stays READY, then advances PICKED_UP → DELIVERED. Cancellation before pickup follows the role rules above. Only authorized participants can read the order. Customer tracking and support additionally check ownership. Admin access uses a separately issued token.
 
 SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending offer per order reserves a slot. A partial unique index on ACCEPTED offers enforces one winner. At 30 seconds an offer stops being acceptable even if the expiry worker runs later. Pending offers for offline riders are withdrawn. Offline assignment recovery before pickup cancels the exact old winner and requeues atomically. The former rider loses pickup rights. After pickup the rider retains the food and stale location becomes an operations alert.
+
+The queue stops looking for a rider after DISPATCH_GIVE_UP_SECONDS, so old undeliverable orders cannot take the slots of new riders. The age counts from the last assignment revocation, otherwise from readiness. An unexpired offer is never interrupted. The order stays READY with no due time, and support says that no rider was found and the order needs manual help. The queue does not pick it up again. The restaurant or an admin can cancel it, and it stays in the admin delays view until then.
 
 ### Modules
 
@@ -206,4 +211,9 @@ Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS
 
 ## Deployment notes
 
-See [operator checklist](docs/LAUNCH.md) before connecting a host. See [Hinglish walkthrough](docs/WALKTHROUGH.md) for a first trace and review questions.
+See [operator checklist](docs/LAUNCH.md) before connecting a host.
+
+## AI use
+
+Built with AI coding assistants (Codex and Claude Code). Design decisions,
+trade-offs and known limits are documented in this README and docs/PERFORMANCE.md.

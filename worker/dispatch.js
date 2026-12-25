@@ -56,6 +56,12 @@ async function recoverOffline(db,limit) {
 const freeJob=`NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id
   AND p.state='PENDING' AND p.expires_ms>${NOW})`;
 
+// The current search began when the last assignment was revoked, otherwise when
+// the food became ready. An expired or withdrawn offer never restarts it.
+const searchAge=`${NOW}-coalesce((SELECT e.occurred_ms FROM order_events e
+  WHERE e.order_id=o.id AND e.event_type='RIDER_ASSIGNMENT_REVOKED'
+  ORDER BY e.id DESC LIMIT 1),o.ready_ms)`;
+
 async function surgeShops(db,jobs,normal,surge) {
   const active=new Set();
   if(surge<=normal) return active;
@@ -116,6 +122,7 @@ export async function drain(env,batchSize=12,expedite=false) {
   if(!candidates.length) return 0;
   const normal=Number(env.RADIUS_M||5000);
   const surge=Number(env.SURGE_RADIUS_M||normal);
+  const giveUp=Number(env.DISPATCH_GIVE_UP_SECONDS||300)*1000;
   const expanded=await surgeShops(db,candidates,normal,surge);
   const due=await groupPickups(db,candidates);
   const tasks=[];
@@ -133,17 +140,19 @@ export async function drain(env,batchSize=12,expedite=false) {
         JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
         WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms=?
           AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?
-          AND ${activeLoad}+${held}<r.capacity
+          AND ${searchAge}<? AND ${activeLoad}+${held}<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING')
         ORDER BY coalesce((SELECT max(prev.created_ms) FROM offers prev
           WHERE prev.order_id=o.id AND prev.rider_id=r.id),0), ${distance2}, ${compatible}, r.id LIMIT 1`,
-        uid(),radius,radius/111000,radius/111000,id,due_ms,threshold),
+        uid(),radius,radius/111000,radius/111000,id,due_ms,threshold,giveUp),
       // With a future deadline only a successful INSERT can reschedule.
       // Otherwise a duplicate hint would continually postpone the next retry.
-      sql(db,`UPDATE orders SET due_ms=coalesce(
-        (SELECT expires_ms FROM offers WHERE order_id=? AND state='PENDING'),${NOW}+1500)
-        WHERE id=? AND due_ms=? AND (due_ms<=${NOW} OR changes()=1)
-          AND status='READY' AND rider_id IS NULL`,id,id,due_ms)
+      // A search past its limit leaves the queue, unless an offer is still open.
+      sql(db,`UPDATE orders AS o SET due_ms=CASE WHEN ${searchAge}>=?
+          AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING') THEN NULL
+        ELSE coalesce((SELECT expires_ms FROM offers WHERE order_id=? AND state='PENDING'),${NOW}+1500) END
+        WHERE id=? AND due_ms=? AND (due_ms<=${NOW} OR changes()=1 OR ${searchAge}>=?)
+          AND status='READY' AND rider_id IS NULL`,giveUp,id,id,due_ms,giveUp)
     );
   }
   const writes=await db.batch(tasks);

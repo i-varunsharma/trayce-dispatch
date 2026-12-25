@@ -147,5 +147,3 @@ To point a fork at another backend, change the host in the three `destination` l
 - Live answers chosen by Gemini have not been tested through the dashboard. Local-classifier answers have.
 - Map tiles come from a free public service with no uptime guarantee. Without them the map keeps its markers on a plain background and says so.
 - Simulated figures come from an invented fleet. They say nothing about the backend's performance. For measured results see [PERFORMANCE.md](../docs/PERFORMANCE.md).
-
-To prepare for explaining this code, read the [walkthrough](docs/WALKTHROUGH.md).

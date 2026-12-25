@@ -119,7 +119,8 @@ export function stream(req,env,a,initial) {
     const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location]);
     if(next===key) return;
     key=next;
-    controller.enqueue(encoder.encode('event: order\ndata: '+JSON.stringify(snap)+'\n\n'));
+    // No event name, so EventSource clients receive it through onmessage.
+    controller.enqueue(encoder.encode('data: '+JSON.stringify(snap)+'\n\n'));
     if(terminal(snap)) stop();
     else schedule();
   }

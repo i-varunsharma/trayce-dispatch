@@ -11,7 +11,7 @@ test('auth, role boundaries, signatures over raw bytes, retries and cancellation
   await assert.rejects(c.create(s,s),{status:403});
   await assert.rejects(c.request('orders',a,{}),{status:400});
   await assert.rejects(c.ping(r,{lat:100,lng:0}),{status:400});
-  await assert.rejects(c.create(a,s,'x',{items:[{name:'food',price:20}]}),{status:400});
+  await assert.rejects(c.create(a,s,'x',{total:19,items:[{name:'food',price:20}]}),{status:400});
   const results=await Promise.all(Array.from({length:20},()=>c.create(a,s,'retry')));
   assert.equal(new Set(results.map(o=>o.id)).size,1);
   const [o]=results;
