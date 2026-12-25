@@ -24,7 +24,45 @@ flowchart LR
   Support -. Filtered question only .-> Gemini[Optional Gemini selection]
 ```
 
-See [performance and complexity](docs/PERFORMANCE.md) and the [Railway checklist](docs/LAUNCH.md).
+See [architecture](ARCHITECTURE.md), [performance and complexity](docs/PERFORMANCE.md) and the [Railway checklist](docs/LAUNCH.md).
+
+## Feature status
+
+Done means the feature is built and the listed tests cover it. Partial means it covers only part of what the name suggests.
+
+| Feature | Status | Main file | Tests | Limits |
+| --- | --- | --- | --- | --- |
+| M1 · JWT authentication, four roles, validation, one error format | Done | [auth.js](worker/auth.js), [common.js](worker/common.js) | [contract](tests/contract.test.js), [api](tests/api.test.js) | No sign-up or login endpoint. See [Test logins](#test-logins) |
+| M2 · Order steps, cancellation rules, safe retries | Done | [orders.js](worker/orders.js) | [contract](tests/contract.test.js), [api](tests/api.test.js), [orders](tests/orders.test.js) | A customer cannot cancel once the order is READY |
+| M3 · Rider locations, five-second pings, offline after 60 seconds | Done | [actors.js](worker/actors.js), [dispatch.js](worker/dispatch.js) | [dispatch](tests/dispatch.test.js), [recovery](tests/recovery.test.js), [release](tests/release.test.js) | Uses a latitude index and an exact distance check, not a full spatial index. The ping interval is up to the client |
+| M4 · Queue-based dispatch, 30-second offers, reassignment, no double assignment, capacity | Done | [dispatch.js](worker/dispatch.js), [queue.js](local/queue.js) | [dispatch](tests/dispatch.test.js), [recovery](tests/recovery.test.js), [release](tests/release.test.js), [giveup](tests/giveup.test.js) | No decline endpoint, so an unwanted offer has to expire. After five minutes without a rider the search stops for good, and the restaurant or an admin has to cancel the order |
+| M5 · Live tracking over SSE with a changing ETA | Done | [tracking.js](worker/tracking.js) | [api](tests/api.test.js), [sse](tests/sse.test.js), [release](tests/release.test.js) | The ETA is a straight-line estimate |
+| M6 · Signed payment webhook, replay protection, payment before acceptance | Done | [auth.js](worker/auth.js), [orders.js](worker/orders.js) | [payments](tests/payments.test.js), [api](tests/api.test.js) | Mock provider, no refunds. Paid orders that were cancelled are listed for manual review |
+| M7 · AI support from real order data, delay reasons | Done | [support.js](worker/support.js), [gemini.js](worker/gemini.js), [delays.js](worker/delays.js) | [gemini](tests/gemini.test.js), [support-hardening](tests/support-hardening.test.js), [delays](tests/delays.test.js) | Gemini only chooses which lookup to run. The answer text comes from fixed templates. The tests use a fake Gemini. In local live checks on 24 December 2026 with the present four-second limit, five of seven questions used Gemini. One in Hindi and one in Hinglish timed out and used the local fallback |
+| G1 · Integration tests for dispatch races | Done | [dispatch.test.js](tests/dispatch.test.js), [recovery.test.js](tests/recovery.test.js) | [Dispatch race tests](#dispatch-race-tests) | They run one server with up to three dispatch threads. Several servers are not supported, so that case is not tested |
+| G2 · A simulator script that creates 200 orders and 100 moving riders | Done | [simulate.js](scripts/simulate.js) | [sse](tests/sse.test.js): "the simulator still follows every tracked order to delivery" | `npm run simulate` defaults to 200 orders, 100 riders and 120 seconds. It needs a running server with test logins on. A run with these defaults on 26 December 2026 delivered 200 of 200 orders. The command opens no live tracking streams. The automated test does, with 3 orders and 3 riders |
+| Bonus · Batching | Partial | [dispatch.js](worker/dispatch.js) | [pressure](tests/pressure.test.js), [release](tests/release.test.js) | Groups two orders from the same shop with nearby drops. No route planning, no pairs across shops, and the nearest rider still wins each offer |
+| Bonus · Surge | Done | [dispatch.js](worker/dispatch.js) | [pressure](tests/pressure.test.js), [dispatch](tests/dispatch.test.js) | Widens the search radius for a busy shop. Off unless SURGE_RADIUS_M is larger than RADIUS_M |
+| Bonus · Rate limiting | Done | [auth.js](worker/auth.js) | [hardening](tests/hardening.test.js), [contract](tests/contract.test.js), [dispatch](tests/dispatch.test.js) | Counts live in one process and reset on restart. Behind a proxy, callers can share the test-login and webhook limits |
+
+### Dispatch race tests
+
+Each test starts the real server on a temporary SQLite database. `npm test` runs them all.
+
+| File | Test | What must hold |
+| --- | --- | --- |
+| [dispatch](tests/dispatch.test.js) | concurrent queue workers, duplicate acceptance and release | Ten accepts at once for each of two offers. One wins per offer, and the rider stays within capacity |
+| [dispatch](tests/dispatch.test.js) | two valid offers for the last slot after a capacity reduction | Two accepts at once for one free slot. One wins |
+| [recovery](tests/recovery.test.js) | reconnection wins before recovery takes the write lock | A rider who comes back in time keeps the order |
+| [recovery](tests/recovery.test.js) | reconnection and acceptance beat stale pending recovery | A rider who comes back and accepts keeps the order |
+| [recovery](tests/recovery.test.js) | cancellation between discovery and recovery cannot resurrect the job | A cancelled order never returns to the queue |
+| [recovery](tests/recovery.test.js) | pickup committed during recovery keeps the food with the original rider | Pickup beats recovery |
+| [recovery](tests/recovery.test.js) | a slower recovery worker cannot undo the replacement assignment | The new rider keeps the order |
+| [recovery](tests/recovery.test.js) | pickup authorized before revocation still fails if reassignment commits first | The old rider cannot pick up an order that has moved on |
+| [recovery](tests/recovery.test.js) | three queue workers recover two orders without exceeding the replacement rider capacity | One order moves and one waits |
+| [pressure](tests/pressure.test.js) | a delivery racing new readiness and a reconnect never overbook the released slot | One free slot gets one offer |
+| [release](tests/release.test.js) | cancel and accept serialize, releasing capacity for independent work | The order ends cancelled and the slot is free again |
+| [history](tests/history.test.js) | concurrent requests and three workers record one complete, durable Paneer Thali timeline | Eight identical creates return one order. Then six copies of each later step at once, including accept, and one of each succeeds |
 
 ## Run on your laptop
 
@@ -44,6 +82,33 @@ npm run demo
 ```
 
 Visit [API docs](http://127.0.0.1:3000/docs), [OpenAPI JSON](http://127.0.0.1:3000/openapi.json) or [health](http://127.0.0.1:3000/health). The demo uses real HTTP endpoints with synthetic actors and shows a full order lifecycle. The optional Swagger UI uses a CDN. The page includes an offline schema reference.
+
+### Test logins
+
+There are no fixed accounts. `POST /api/eval/actors` creates new synthetic actors and returns one token for each. It works only while `EVAL_ENABLED=true`, which `npm run setup` turns on locally. Otherwise it answers 404. It was on at the hosted backend on 26 December 2026.
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/eval/actors \
+  -H 'Content-Type: application/json' \
+  -d '{"riders":1,"restaurants":1,"customers":1,"near":{"lat":28.61,"lng":77.21},"rider_capacity":2}'
+```
+
+For the hosted backend, replace `http://127.0.0.1:3000` with `https://trayce-dispatch-production.up.railway.app`.
+
+The 201 response has this shape. The capital words stand for real values.
+
+```json
+{
+  "riders": [{"id": "RIDER_ID", "capacity": 2, "token": "RIDER_TOKEN"}],
+  "restaurants": [{"id": "RESTAURANT_ID", "token": "RESTAURANT_TOKEN"}],
+  "customers": [{"id": "CUSTOMER_ID", "token": "CUSTOMER_TOKEN"}]
+}
+```
+
+- Send a token as `Authorization: Bearer CUSTOMER_TOKEN`, or paste it into the Authorize box in the API docs. It lasts 24 hours and acts only as that one actor.
+- A new rider counts as online for 60 seconds. After that, send location pings to keep getting offers.
+- The endpoint never creates admins. An admin token needs the server's own `JWT_SECRET`. For local use, `npm run token` prints one that lasts an hour.
+- Tokens alone cannot pay for an order, because the payment webhook is signed with `WEBHOOK_SECRET`. To see a full delivery, run `npm run demo` locally.
 
 ### Configuration and migrations
 
@@ -127,9 +192,9 @@ The queue stops looking for a rider after DISPATCH_GIVE_UP_SECONDS, so old undel
 
 ### Support and operational evidence
 
-The server authenticates the customer or admin and verifies order access before any external request. With a key, [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling) selects one parameterless function from get_order, get_tracking (including ETA), get_delay_evidence and get_order_history. The configurable [Flash-Lite model](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) receives only allowlisted question words. Names, addresses, payment records, order identifiers, tokens and coordinates are excluded from the request by design. Filtering can lose context.
+The server authenticates the customer or admin and verifies order access before any external request. With a key, [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling) selects one parameterless function from get_order, get_tracking (including ETA), get_delay_evidence and get_order_history. The configurable [Flash-Lite model](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) receives only allowlisted question words. Any word with a digit in it is dropped first, so no part of an order ID is sent. Names, addresses, payment records, order identifiers, tokens and coordinates are excluded from the request by design. Filtering can lose context.
 
-The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. The selected_tool field identifies the chosen operation. tool_calls records the common get_order read and any additional executed operation. Common response fields are projected from that same row. No model prose is rendered. The source field reports gemini or local. A 502 or 504 without Retry-After can trigger one retry if at least 1.5 seconds remain in the same four-second default budget. Missing credentials, timeouts, provider errors and malformed replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. In the latest three live probes, English and Hindi used Gemini, while the Hinglish request timed out and fell back to verified local facts. The standard test suite stays offline.
+The server rejects unknown tools, arguments and multiple calls. It reads a fresh authorized snapshot after selection and executes the chosen function. Required status, tracking and delay fields are always computed. History is limited to six recent event types. The selected_tool field identifies the chosen operation. tool_calls records the common get_order read and any additional executed operation. Common response fields are projected from that same row. No model prose is rendered. The source field reports gemini or local. A 502 or 504 without Retry-After can trigger one retry if at least 1.5 seconds remain in the same four-second default budget. Missing credentials, timeouts, provider errors and malformed replies use local English, Hindi and Hinglish naive Bayes classification. Database errors return 503. In three live probes on 24 December 2026, English and Hindi used Gemini, while the Hinglish request timed out and fell back to verified local facts. In a second check that day, three of four questions used Gemini and one in Hindi timed out. The standard test suite stays offline.
 
 ### Dispatch preferences and limits
 
@@ -203,7 +268,7 @@ The first command includes tests, the idle queue, geo, SSE, lock, capacity-relea
 
 ### Measured local results
 
-The backend suite now passes 104/104 tests. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
+The backend suite now passes 105/105 tests. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
 
 READY-to-offer p50/p95/p99 was 1/7/7 ms. READY-to-accept p95 was 802 ms including the simulated rider polling cycle. Capacity release to offer p95 was 4 ms in a separate one-rider test. The surge fixture used two riders inside 5 km and one additional rider beyond 5 km, pairing six orders into three compatible pickups. Strict nearest-rider preference still applies.
 
@@ -213,7 +278,28 @@ Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS
 
 See [operator checklist](docs/LAUNCH.md) before connecting a host.
 
-## AI use
+## AI usage log
 
-Built with AI coding assistants (Codex and Claude Code). Design decisions,
-trade-offs and known limits are documented in this README and docs/PERFORMANCE.md.
+Built with AI assistants. This log uses the Git history, the local handover notes, the earlier Claude Code sessions in this project and the owner's own statements. The owner's statements are the source for the tool name in the Codex rows, and for the whole of the ChatGPT and Claude (chat) rows. Commits carry the owner's name whichever tool was used.
+
+| Date | Tool | What it did | How it was checked |
+| --- | --- | --- | --- |
+| 23 Dec 2026 | Codex | Generated the starter project, ran it locally and saved it as the first commit (89ca60e) | 7 of 7 tests passed and one demo order was delivered |
+| 23 Dec 2026 | Claude Code | Reviewed the starter, read-only | 7 of 7 tests passed, and a local run delivered 300 of 300 orders with no double assignment. Six tests reproduced problems, such as an order stuck with an offline rider and a late payment that was not recorded |
+| 23 Dec 2026 | Codex | Took orders back from riders who go offline before pickup (bc7cbd6) | 9 of the first 10 new tests failed before the fix. Then 19 of 19 passed |
+| 23 Dec 2026 | Codex | Recorded late payments and tightened token checks, input checks and request limits (0e43f09) | 7 of the first 13 new tests failed before the fixes. Then 37 of 37 passed |
+| 23 Dec 2026 | Claude Code | Reviewed the first three commits before publishing, read-only | 37 of 37 tests passed, 300 of 300 orders were delivered with no double assignment, and no secret was found in the history. The weak AI support was still open |
+| 24 Dec 2026 | Codex | Added order history and delay rules (d51fe8c) | The first eight new tests failed before the change. Then 52 of 52 passed |
+| 24 Dec 2026 | Codex | Made dispatch wake faster, added Gemini with a local fallback, shared live tracking reads, and added audit scripts, benchmarks and CI (cdd05d3, 764fa68, f6d4047, 83b70fe, 6752861) | 75 of 75 tests passed. A local run delivered 300 of 300 orders with no double assignment and no rider over capacity |
+| 24 Dec 2026 | Codex | Wrote up the measurements, corrected benchmark timing and tried Gemini live (b4164a9, a44bad1, 6dac004) | Load runs were repeated after the timing fix. English, Hindi and Hinglish test questions each used Gemini, and another customer got a 403 |
+| 24 Dec 2026 | Claude Code | Reviewed the code at a44bad1, read-only | 75 of 75 tests passed, and 300 of 300 orders were delivered with no double assignment and no rider over capacity. It found no critical fault and five serious risks: the default network address on Railway, a lockout after 10,000 callers in a minute, batching and surge that rarely or never took effect, and Gemini timeouts |
+| 24 Dec 2026 | Codex | Kept request limits bounded, sped up offers when a slot frees, made surge depend on waiting orders and free riders, grouped nearby pickups from the same shop, moved API writes to their own thread and capped Gemini time (82f53e2, 9075f89, a7bdc0e, 01e9fe5, 9bc201d) | 90 of 90 tests passed and 300 of 300 orders were delivered. Live Gemini worked in English and Hindi. Hinglish timed out and used the local fallback |
+| 24 Dec 2026 | Claude Code | Reviewed those changes up to 9bc201d, read-only | 90 of 90 tests passed and 300 of 300 orders were delivered with no double assignment. Killing the writer thread under load lost none of the 205 confirmed writes. One Hindi question to live Gemini timed out and used the local fallback. It found nothing that should block publishing |
+| 25 Dec 2026 | Claude Code | Built the dashboard with a simulated demo and one-order live tracking (e03b8ea) | 107 of 107 dashboard tests and 90 of 90 backend tests passed. Also tried in Chromium, and separate Claude Code agents reviewed it in three read-only rounds |
+| 25 Dec 2026 | Claude Code | Put the dashboard online on Vercel, linked it in the README and recorded the hosted checks (e533918) | The hosted files matched the tested build. One unpaid synthetic order was followed live and cancelled |
+| 26 Dec 2026 | Claude (chat) | Reviewed the repository, found the dispatch, validation and SSE issues and wrote the fix prompts | A 300-order test with five parallel accepts per offer had no double assignment |
+| 26 Dec 2026 | Claude Code | Stopped endless searches for a rider, accepted address text and totals with fees, and sent tracking as default SSE messages (d0afb55, e523a2e, 29889a1) | Each fix began with a failing test. Then 104 of 104 backend and 110 of 110 dashboard tests passed, and 300 of 300 orders were delivered |
+| 26 Dec 2026 | Claude Code | Took local AI tool settings (5fce983) and internal notes (28bf08f) out of the repository, recorded the fixes (27ef557) and updated the test count (5031b95) | Both suites were rerun on merged main. 104 of 104 and 110 of 110 passed |
+| 26 Dec 2026 | Claude Code | Kept every part of an order ID away from Gemini, which also ended a randomly failing test (b5edfea) | A new test with a fixed ID failed before the fix. Then the Gemini tests passed in 60 of 60 runs, and 105 of 105 backend tests passed |
+| 26 Dec 2026 | Claude Code | Wrote ARCHITECTURE.md, the feature status, the test logins section and this log | Statements were compared with the code, the tests and the sources named above. Then 105 of 105 backend and 110 of 110 dashboard tests passed |
+| Date not recorded | ChatGPT | Helped write prompts and read the review reports | No separate check is recorded |
