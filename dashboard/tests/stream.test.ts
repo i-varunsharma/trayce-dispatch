@@ -63,6 +63,18 @@ describe('order stream', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each(['', 'event: message\n', 'event: order\n'])('reads snapshots framed with %j', async (prefix) => {
+    const link = socket();
+    const run = follow([link.open]);
+    await flush();
+    link.send(`${prefix}data: ${JSON.stringify(order())}\n\n`);
+    link.send('event: other\ndata: not a snapshot\n\n');
+    await flush();
+    expect(run.statuses).toEqual(['READY']);
+    expect(run.last()).toEqual({ kind: 'live' });
+    run.stop();
+  });
+
   it('reconnects after a dropped connection and resets the backoff', async () => {
     const [first, second, third] = [socket(), socket(), socket()];
     const run = follow([first.open, second.open, third.open]);

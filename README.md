@@ -76,7 +76,7 @@ The test factory is enabled by local setup. It mints 24-hour bearer JWTs. Copy t
 | GET | /api/riders/{id}/offers | Own rider JWT. Active offers have offer_id, order_id and expires_ms. |
 | POST | /api/riders/{id}/offers/{offerId}/accept | Own rider JWT. Atomic acceptance, HTTP 409 when invalidated. |
 | GET | /api/orders/{id} | Customer, assigned rider, restaurant or admin. Includes status, total, location and ETA when available. |
-| GET | /api/orders/{id}/track | Customer or admin. Server-sent events, one current JSON snapshot per order event. |
+| GET | /api/orders/{id}/track | Customer or admin. Server-sent events. Each default message event (onmessage) carries one current JSON snapshot. |
 | POST | /api/support/ask | Customer or admin. Supply order_id and question. |
 | GET | /api/admin/delays | Up to 200 active orders with operational delay categories. Mint a local development admin token with npm run token. |
 

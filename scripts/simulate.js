@@ -18,7 +18,7 @@ async function watch(c,order,a,samples) {
     while(pending.includes('\n\n')) {
       const end=pending.indexOf('\n\n'),frame=pending.slice(0,end);
       pending=pending.slice(end+2);
-      if(!frame.startsWith('event: order')) continue;
+      if(!frame.startsWith('data: ')) continue;
       const data=JSON.parse(frame.split('data: ')[1]);
       assert.equal(data.id,order.id);
       if(!first) samples.push(Date.now()-Math.max(Date.parse(data.updated_at),data.rider_location?.seen_ms??0));
