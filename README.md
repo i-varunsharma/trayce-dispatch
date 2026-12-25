@@ -56,6 +56,7 @@ Use [the environment template](.env.example) for a manual setup. Local setup ena
 | EVAL_ENABLED | Only the string true enables test actors. The factory never creates admins |
 | QUEUE_WORKERS | Default one. Zero is for manual worker tests and keeps readiness unhealthy |
 | RADIUS_M, SURGE_RADIUS_M | Normal 5,000 m. Setup sets surge to 8,000 m. Omitting surge keeps the normal radius |
+| DISPATCH_GIVE_UP_SECONDS | Default 300. Positive whole seconds before the queue stops looking for a rider. Invalid values fail startup |
 | GEMINI_API_KEY, GEMINI_MODEL | Optional key and model, default gemini-3.5-flash-lite. Leave the key blank to stay local |
 | GEMINI_TIMEOUT_MS | Total provider budget in milliseconds. Default 4000, range 100–8000 |
 
@@ -110,6 +111,8 @@ curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" "http://127.0.0.1:3000/api/or
 A customer creates PLACED with an idempotency key scoped to that customer. A matching receipt sets paid. The restaurant advances PLACED → ACCEPTED → READY. A rider accepts an offer while status stays READY, then advances PICKED_UP → DELIVERED. Cancellation before pickup follows the role rules above. Only authorized participants can read the order. Customer tracking and support additionally check ownership. Admin access uses a separately issued token.
 
 SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending offer per order reserves a slot. A partial unique index on ACCEPTED offers enforces one winner. At 30 seconds an offer stops being acceptable even if the expiry worker runs later. Pending offers for offline riders are withdrawn. Offline assignment recovery before pickup cancels the exact old winner and requeues atomically. The former rider loses pickup rights. After pickup the rider retains the food and stale location becomes an operations alert.
+
+The queue stops looking for a rider after DISPATCH_GIVE_UP_SECONDS, so old undeliverable orders cannot take the slots of new riders. The age counts from the last assignment revocation, otherwise from readiness. An unexpired offer is never interrupted. The order stays READY with no due time, and support says that no rider was found and the order needs manual help. The queue does not pick it up again. The restaurant or an admin can cancel it, and it stays in the admin delays view until then.
 
 ### Modules
 

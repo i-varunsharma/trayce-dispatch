@@ -18,6 +18,9 @@ for(const radius of [RADIUS_M,SURGE_RADIUS_M]) {
   if(radius!==undefined && (!Number.isInteger(Number(radius)) || radius<=0 || radius>Math.PI*6371000))
     throw Error('Invalid dispatch radius');
 }
+const DISPATCH_GIVE_UP_SECONDS=Number(process.env.DISPATCH_GIVE_UP_SECONDS??300);
+if(!Number.isSafeInteger(DISPATCH_GIVE_UP_SECONDS) || DISPATCH_GIVE_UP_SECONDS<=0 ||
+  DISPATCH_GIVE_UP_SECONDS>Number.MAX_SAFE_INTEGER/1000) throw Error('Invalid DISPATCH_GIVE_UP_SECONDS');
 const file=process.env.DB_FILE || 'data/trayce.sqlite';
 const profiling=process.send && process.env.BENCHMARK==='true';
 const DB=apiDatabase(file,profiling,()=>{
@@ -51,7 +54,7 @@ env.onCapacity=()=>workers.values().next().value?.postMessage('capacity');
 env.workerReady=()=>!closing && DB.ready() && [...workers].some(w=>Date.now()-w.heartbeat<10000);
 function spawn() {
   const worker=new Worker(new URL('./queue.js',import.meta.url),{
-    workerData:{file,RADIUS_M,SURGE_RADIUS_M,profiling},env:{}
+    workerData:{file,RADIUS_M,SURGE_RADIUS_M,DISPATCH_GIVE_UP_SECONDS,profiling},env:{}
   });
   worker.on('message',({heartbeat,ids,dispatch})=>{
     if(dispatch) metrics.dispatch=dispatch;

@@ -61,7 +61,7 @@ async function measure(n,mode,old=0) {
       const id='job'+i;
       sql(db,`INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,
         status,payment_id,created_ms,updated_ms,ready_ms,due_ms)
-        VALUES (?,'c','s',?,'x',18000,'[]',0,0,'READY',?,1,2,2,0)`,id,id,id).all();
+        VALUES (?,'c','s',?,'x',18000,'[]',0,0,'READY',?,1,2,${NOW},0)`,id,id,id).all();
       const start=performance.now();
       await drain({DB});
       if(i>=2) times.push(performance.now()-start);
