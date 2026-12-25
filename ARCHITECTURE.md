@@ -1,0 +1,73 @@
+# Architecture
+
+The Trayce backend is one Node.js 24 process with one SQLite file. It uses no external packages, message broker or cache. The [dashboard](dashboard/README.md) is a separate React app. See the [README](README.md) for setup and [PERFORMANCE.md](docs/PERFORMANCE.md) for measurements.
+
+```mermaid
+flowchart LR
+  Apps[Customer, restaurant and rider apps]
+  Pay[Mock payment provider]
+  Gemini[Gemini, optional]
+  subgraph Node[One Node.js process]
+    API[HTTP thread: checks, reads, live tracking]
+    Writer[Writer thread: API writes]
+    Dispatch[Dispatch thread: picks riders]
+  end
+  DB[(SQLite file, WAL mode)]
+  Apps -->|Requests with a token| API
+  API -->|Live order updates| Apps
+  Pay -->|Signed webhook| API
+  API -->|Reads| DB
+  API --> Writer
+  Writer -->|Saves| DB
+  API -. Wake-up hint .-> Dispatch
+  Dispatch <-->|Due orders and offers| DB
+  API -. Known question words only .-> Gemini
+```
+
+## Data model
+
+| Table | Key columns | Unique indexes |
+| --- | --- | --- |
+| `actors`: customers, restaurants, riders | `role`, `capacity`, `lat`, `lng`, `seen_ms` | `id` |
+| `orders` | `status`, `total`, `rider_id`, `due_ms` | `(customer_id, idem)`, `payment_id`, `accepted_offer` |
+| `offers`: every offer to a rider | `order_id`, `rider_id`, `state`, `expires_ms` | `one_open`: one PENDING per order. `one_winner`: one ACCEPTED per order |
+| `order_events`: order history | `order_id`, `event_type`, `occurred_ms` | `once_per_order`: one-time events. `once_per_offer`: each type once per offer |
+
+`due_ms` is the dispatch queue. It is set only while an order is READY without a rider, so the queue survives a restart. Triggers in the [schema](drizzle) write each event in the same transaction as the change.
+
+## The path of one order
+
+1. **Create.** Retrying with the same `Idempotency-Key` and data returns the same order.
+2. **Pay.** The webhook signature must be valid and at most five minutes old, and the amount must equal the total. Each payment ID works once.
+3. **Prepare.** The restaurant can accept only a paid order. Marking it READY sets `due_ms` in the same update.
+4. **Offer.** The dispatch thread picks the nearest rider who was seen in the last 60 seconds and has a free slot, within 5 km of the restaurant or further when that shop is busy. Riders not yet offered this order come first.
+5. **Accept.** The rider has 30 seconds, then the offer moves on. If nobody is free, dispatch retries after 1.5 seconds. After five minutes it stops and the order needs manual help.
+6. **Deliver.** The rider marks PICKED_UP, then DELIVERED. The customer sees status, location and ETA through server-sent events.
+
+## Stopping double assignment and late accepts
+
+- **One writer at a time.** An accept runs in a `BEGIN IMMEDIATE` transaction, and SQLite allows one writer, so two accepts cannot overlap.
+- **Everything is checked inside it.** The offer is this rider's, still PENDING and not expired. The rider is online and below capacity. The order is READY with no rider. Otherwise nothing changes and the rider gets an error, usually 409.
+- **Late accepts lose.** The time is read after the lock is held, and exactly 30 seconds is too late.
+- **Unique indexes are the safety net.** Even a code bug cannot give an order two accepted offers.
+- **Capacity.** Active orders and open offers both use a slot when a new offer is made.
+- **Silent riders.** After 60 seconds without a ping, a rider loses open offers and orders not yet picked up. Those orders return to the queue.
+
+See [dispatch.js](worker/dispatch.js) and the [race tests](README.md#dispatch-race-tests).
+
+## How location writes scale
+
+- A ping updates the rider's one row and keeps no old positions. A hundred riders pinging every five seconds make 20 updates a second.
+- A writer thread saves pings, so the HTTP thread does not wait for a lock. When 1,024 writes are waiting, the API answers 503.
+- The index `nearby(role, lat, seen_ms)` narrows riders to a latitude band before an exact distance check. It is not a full spatial index.
+- In a local run with 300 orders and 100 riders, 99% of pings finished within 9.09 ms.
+- All writes share one SQLite writer. With many more riders, live locations would move out first, for example to Redis.
+
+## Trade-offs
+
+- **SQLite, not Postgres and Redis.** One transaction covers the order, offer, capacity and queue, with no other service to run. The cost is one writer and one machine.
+- **Nearest rider, not batch matching.** Each order gets a quick, simple decision. The cost is uneven work: only 16 of 100 riders got orders in the 300-order run.
+- **Straight-line ETA.** It needs no map service, but it ignores roads and traffic. It uses distance plus 25%, at 20 km/h, plus two minutes before pickup.
+- **Single server.** There is nothing to coordinate, but if it stops, the service stops. Orders, offers and the queue stay in the database.
+
+A second server would need a shared database, shared rate limits and shared tracking updates. None of that is built.
