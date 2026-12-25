@@ -25,17 +25,19 @@ The dashboard therefore calls its own domain, and [`vercel.json`](../vercel.json
 | Requirement | How it is met | State |
 | --- | --- | --- |
 | Nothing else is reachable | No wildcard. The order ID must be 36 characters of hex and dashes | Tested with Vercel's routing library. 16 other paths, including actor creation, the payment webhook, admin and order creation, were not forwarded |
-| Responses are never cached or shared | `x-vercel-enable-rewrite-caching: 0` and `Cache-Control: private, no-store, no-transform` on `/backend` | Configured. Check once hosted |
-| `Authorization` reaches the backend | The browser sends it on a same-origin request | Works through the local proxy. Vercel's documentation does not mention this header, so check once hosted |
-| Live updates stream | `no-transform`, and the backend already sends `X-Accel-Buffering: no` | Works through the local proxy. Check once hosted |
-| Dropped streams recover | Client retries with backoff, and treats 40 silent seconds as a dead link | Tested by killing and restarting a local backend |
+| Responses are never cached or shared | `x-vercel-enable-rewrite-caching: 0` and `Cache-Control: private, no-store, no-transform` on `/backend` | Checked on the hosted page: every `/backend` response carried `private, no-store, no-transform` |
+| `Authorization` reaches the backend | The browser sends it on a same-origin request | Checked on the hosted page with a test customer's token |
+| Live updates stream | `no-transform`, and the backend already sends `X-Accel-Buffering: no` | Checked on the hosted page. A cancellation appeared 1.6 seconds after it was sent |
+| Dropped streams recover | Client retries with backoff, and treats 40 silent seconds as a dead link | Tested by killing and restarting a local backend. On the hosted page, a stream cut by a network fault was back in 1.4 seconds |
 
 Two side effects:
 
 - **Shared quotas.** The backend counts per-peer limits by socket address. Behind a proxy, many visitors look like one peer and share its limit of 60,000 authenticated requests a minute. The limits per customer (2,400 requests and 30 support questions a minute) are unaffected.
-- **Long streams.** Vercel documents a 120-second limit on proxied requests and does not say how it treats streams. If it ends one, the client reconnects and the header reads "Reconnecting" for about a second.
+- **Long streams.** Vercel documents a 120-second limit on proxied requests and does not say how it treats streams. If it ends one, the client reconnects and the header reads "Reconnecting" for about a second. Still unproved: the longest single stream so far ran for about 86 seconds.
 
 ### Check after the first deployment
+
+Run on 25 December 2026 against [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app). All five requests below answered as shown, and one test order was followed until it was cancelled. Point 2 is the only one left open. Repeat the checks after changing `vercel.json`.
 
 Replace the host with the dashboard's own address.
 
@@ -108,4 +110,5 @@ Adding fields or endpoints leaves the published contract intact. Renaming or rem
 ## Deployment side effects
 
 - The backend tests run `tests/*.test.js` at the repository root, so they do not pick up the dashboard's tests. CI does not run the dashboard's checks either.
-- If Railway deploys automatically from `main`, merging this branch will redeploy the backend even though no backend file changed. Consider merging after judging, or set a watch path that excludes `dashboard/`.
+- Railway deploys automatically from `main`, so every push redeploys the backend, even when only documentation or `dashboard/` changed. A watch path that excludes `dashboard/` would avoid that.
+- The Railway service was seen to stop after some minutes without traffic, and its first answer after waking was a 503 from `/health`. An external cron job now requests `/health` every two minutes. After 13 minutes with no other traffic from us, the first request answered 200.

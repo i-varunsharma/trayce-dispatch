@@ -2,6 +2,10 @@
 
 Trayce coordinates food delivery from checkout to live tracking. The challenge models a city handling 50,000 orders a day. A READY order should reach a nearby online rider within seconds, with one owner at a time and no rider over capacity. Trayce also verifies mock payments, explains delays using recorded evidence and exposes a synthetic evaluation API. Use synthetic data only.
 
+**Live** · [Dispatch dashboard](https://trayce-dispatch.vercel.app) · [API docs](https://trayce-dispatch-production.up.railway.app/docs) · [Health](https://trayce-dispatch-production.up.railway.app/health)
+
+The dashboard opens on a simulated fleet that runs in your browser and is labelled as simulated. Its **Live order** tab follows one real order on this backend. See the [dashboard README](dashboard/README.md).
+
 **Stack** · Node.js 24, JavaScript modules, built-in HTTP, Web Crypto, SQLite WAL, worker threads and server-sent events. No external runtime packages. Optional Gemini function calling.
 
 ```mermaid

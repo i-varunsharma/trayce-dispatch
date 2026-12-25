@@ -33,7 +33,7 @@ Header ke theek neeche ek patti hamesha dikhti hai, scroll karne par bhi. **Ambe
 
 ## Dry run 3: ek request Vercel se backend tak
 
-Ye flow config aur local tests se samjha gaya hai. Deploy ke baad isse asli page par confirm karna baaki hai.
+Ye flow 25 December 2026 ko asli page, [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app), par ek test order se check kiya gaya hai.
 
 1. Browser `/backend/api/orders/<id>/track` maangta hai. Ye dashboard ka apna domain hai, isliye CORS ka sawal hi nahi uthta.
 2. `vercel.json` ke `rewrites` mein sirf teen paths hain: health, track aur support. Path match hua toh Vercel request ko Railway par bhejta hai.

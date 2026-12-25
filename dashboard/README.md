@@ -1,5 +1,7 @@
 # Trayce Dispatch Control Center
 
+**Live: [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app)**
+
 Real-time delivery intelligence for the [Trayce dispatch backend](../README.md). A React dashboard with two modes that are never mixed:
 
 - **Simulated demo** runs an invented delivery fleet inside the browser. It needs no backend and no account. An amber "Simulated data" strip stays pinned under the header.
@@ -109,6 +111,8 @@ Endpoints the dashboard would need in order to show a real fleet are listed in t
 
 ## Deploy on Vercel
 
+The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app) redeploys on every push to `main`. To host your own:
+
 1. Import the repository and set **Root Directory** to `dashboard`. Leave "Include source files outside of the Root Directory" at its default. The build does not need them.
 2. Deploy. No environment variables are needed, because the defaults already point at the production backend. To state them explicitly, set:
 
@@ -138,7 +142,7 @@ To point a fork at another backend, change the host in the three `destination` l
 - Live mode tracks one order at a time, because of what the API exposes.
 - The stream sends the current state and not a history. Steps that happen while disconnected are inferred from the difference, or missed.
 - The API does not state a currency. The interface shows ₹.
-- The dashboard has not been hosted on Vercel yet. The proxy rules were compiled and tested with Vercel's own routing library. Whether the hosted proxy passes the `Authorization` header and long streams through is still unproved.
+- The hosted page was checked with one unpaid test order on 25 December 2026. The token, live updates and support answers got through. No single stream has been watched past Vercel's documented 120-second limit yet. The longest ran for about 86 seconds.
 - A visitor to the hosted page needs an order ID and that customer's token to use live mode. Nothing in the page creates them. The [integration report](docs/INTEGRATION.md#check-after-the-first-deployment) shows how the owner can create one test order.
 - Live answers chosen by Gemini have not been tested through the dashboard. Local-classifier answers have.
 - Map tiles come from a free public service with no uptime guarantee. Without them the map keeps its markers on a plain background and says so.
