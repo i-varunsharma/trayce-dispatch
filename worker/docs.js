@@ -41,10 +41,10 @@ operation('post','/api/eval/actors','Create test actors','Evaluation only. Token
   {public:true,created:true,errors:[404],body:object({riders:count,restaurants:count,customers:count,near:point,
     rider_capacity:{...integer,minimum:1,maximum:10,default:2}},['riders','restaurants','customers','near']),
     example:{riders:2,restaurants:1,customers:1,near:samplePoint,rider_capacity:2}});
-operation('post','/api/orders','Place order','Customer. Supply a total or fully priced items. A supplied total must match fully priced items. A retry with the same key and payload returns 200. A different payload returns 409.',receipt,
+operation('post','/api/orders','Place order','Customer. Supply a total or fully priced items. A supplied total may exceed the item sum for fees and tax, but not fall below it. Address text is accepted but not geocoded or stored. Without delivery_location the customer location is used. Coordinates also accept latitude and longitude. A retry with the same key and payload returns 200. A different payload returns 409.',receipt,
   {created:true,retry:true,errors:[409],header:'Idempotency-Key',body:{...object({restaurant_id:string,total:money,
     items:{...array(object({name:string,price:money,quantity:{...integer,minimum:1,maximum:1000,default:1}},['name'])),
-      minItems:1,maxItems:100},delivery_location:point},['restaurant_id']),
+      minItems:1,maxItems:100},delivery_location:point,delivery_address:{oneOf:[string,point]}},['restaurant_id']),
     anyOf:[{required:['total']},{required:['items'],properties:{items:{type:'array',items:{type:'object',required:['price']}}}}]},
     example:{restaurant_id:'RESTAURANT_ID',items:[{name:'Thali',quantity:1,price:180}],delivery_location:samplePoint}});
 operation('post','/api/payments/webhook','Confirm payment','Provider. X-Signature is t=UNIX_SECONDS,v1=HEX_HMAC_SHA256(t + dot + raw body). Five-minute tolerance. The first matching receipt is recorded even after cancellation. A late receipt returns 200 with paid=true and status=CANCELLED for reconciliation. Replays or a second payment return 409. 2400 requests per minute per direct peer.',

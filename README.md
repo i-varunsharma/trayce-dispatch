@@ -69,7 +69,7 @@ The test factory is enabled by local setup. It mints 24-hour bearer JWTs. Copy t
 | Method | Path | Behavior |
 | --- | --- | --- |
 | POST | /api/eval/actors | Test fixture only. Provide riders, restaurants, customers, near with lat and lng, and rider_capacity. |
-| POST | /api/orders | Customer JWT plus Idempotency-Key. Supply restaurant_id and either total or priced items. Optional delivery_location defaults to customer coordinates. |
+| POST | /api/orders | Customer JWT plus Idempotency-Key. Supply restaurant_id and either total or priced items. Optional delivery_location defaults to customer coordinates. delivery_address may be plain text. |
 | POST | /api/payments/webhook | Provider signature over exact request bytes. A success marks the order paid. |
 | POST | /api/orders/{id}/status | Restaurant accepts paid orders and marks them READY. Assigned rider moves to PICKED_UP and DELIVERED. Admin can intervene. |
 | POST | /api/riders/{id}/location | Own rider JWT, numeric lat and lng every five seconds. |
@@ -90,9 +90,11 @@ Start with POST /api/eval/actors and then POST /api/orders. Example bodies in th
 {"restaurant_id":"REPLACE_WITH_RESTAURANT_ID","items":[{"name":"Thali","quantity":1,"price":180}],"delivery_location":{"lat":28.63,"lng":77.22}}
 ```
 
+Coordinates accept latitude and longitude as aliases of lat and lng. Conflicting values return 400. A delivery_address can be coordinates or non-empty text. Text is not geocoded or stored, so without delivery_location the order uses the customer's coordinates.
+
 The payment event contains id, type payment.succeeded and data containing order_id and amount in the same units as the returned total. Send X-Signature as t=TIMESTAMP,v1=HEX where HEX is HMAC-SHA256 with WEBHOOK_SECRET over the timestamp in Unix seconds followed by a dot and the original body. See scripts/client.js for an independent Node implementation. The allowed clock skew is five minutes. Duplicate events are rejected with 409. Customer cancellation is allowed while PLACED or ACCEPTED. Restaurant and admin may also cancel READY before pickup. No refund integration is included.
 
-Amounts must be positive numbers with at most two decimals, up to 10,000,000. An order accepts 1–100 items when supplied and 1–1,000 units per item. With all prices present, the supplied total must match the sum. With partial prices, the total must cover the priced subtotal. A valid signature with an unknown order returns 404 and a mismatched amount returns 422.
+Amounts must be positive numbers with at most two decimals, up to 10,000,000. An order accepts 1–100 items when supplied and 1–1,000 units per item. A supplied total may exceed the sum of the priced items, for fees and tax, but never fall below it. The payment must equal the order total exactly. Without a total, every item needs a price and the total is their sum. A valid signature with an unknown order returns 404 and a mismatched amount returns 422.
 
 The first matching payment receipt returns 200 even after cancellation. In that case `paid` becomes true and the status stays `CANCELLED`. A second receipt returns 409. The local SQLite view `payment_reconciliation` lists paid cancellations for manual review, including the receipt ID, order ID, amount in minor units and time recorded. `LATE_PAYMENT` means cancellation committed first. `CANCELLED_AFTER_PAYMENT` means the payment committed first. Neither case starts dispatch or issues a refund.
 

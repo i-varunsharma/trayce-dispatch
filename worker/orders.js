@@ -1,4 +1,4 @@
-import {check, coords, int, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
+import {check, coords, field, int, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
 import {allow} from './auth.js';
 
 export function money(value) {
@@ -13,14 +13,6 @@ function canonical(x,depth=0) {
   if (Array.isArray(x)) return x.map(v=>canonical(v,depth+1));
   if (x && typeof x==='object') return Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k],depth+1)]));
   return x;
-}
-// Accept existing aliases, but never silently discard null or conflicting values.
-function field(obj,name,alias,fallback) {
-  if(Object.hasOwn(obj,name)) {
-    valid(!Object.hasOwn(obj,alias) || obj[name]===obj[alias],'Conflicting '+name);
-    return obj[name];
-  }
-  return Object.hasOwn(obj,alias)?obj[alias]:fallback;
 }
 export function orderJson(o) {
   return {id:o.id,status:o.status,total:o.total/100,paid:!!o.payment_id,
@@ -52,10 +44,16 @@ export async function createOrder(db,a,body,key) {
   const amount=field(body,'total','amount');
   valid(amount!==undefined || allPriced,'Provide total or priced items');
   const total=amount===undefined?int(sum,1,1000000000,'total'):money(amount);
-  valid(allPriced ? sum===total : sum<=total,'Total does not match items');
+  // Fees and tax can raise the total. The payment must still match it exactly.
+  valid(sum<=total,'Total is below the item sum');
   let p=null;
   for(const key of ['delivery_location','delivery_address','dropoff','customer_location','delivery']) {
     if(!Object.hasOwn(body,key)) continue;
+    // Address text has no coordinates. Without another location the insert uses the customer's.
+    if(key==='delivery_address' && typeof body[key]==='string') {
+      valid(body[key].trim().length>0,'Invalid delivery_address');
+      continue;
+    }
     const point=coords(body[key]);
     valid(!p || (p.lat===point.lat && p.lng===point.lng),'Conflicting destinations');
     p=point;
