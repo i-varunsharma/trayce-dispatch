@@ -1,6 +1,6 @@
 # Architecture
 
-The Trayce backend is one Node.js 24 process with one SQLite file. It uses no external packages, message broker or cache. The [dashboard](dashboard/README.md) is a separate React app. See the [README](README.md) for setup and [PERFORMANCE.md](docs/PERFORMANCE.md) for measurements.
+The Trayce backend is one Node.js 24 process with one SQLite file. It uses no external packages, message broker or cache. The [dashboard](frontend/README.md) is a separate React app. The code is in `backend/`, `ai/`, `database/` and `frontend/`, as shown in the [project structure](README.md#project-structure). See the [README](README.md) for setup and [PERFORMANCE.md](docs/PERFORMANCE.md) for measurements.
 
 ```mermaid
 flowchart LR
@@ -31,9 +31,11 @@ flowchart LR
 | `actors`: customers, restaurants, riders | `role`, `capacity`, `lat`, `lng`, `seen_ms` | `id` |
 | `orders` | `status`, `total`, `rider_id`, `due_ms` | `(customer_id, idem)`, `payment_id`, `accepted_offer` |
 | `offers`: every offer to a rider | `order_id`, `rider_id`, `state`, `expires_ms` | `one_open`: one PENDING per order. `one_winner`: one ACCEPTED per order |
+| `accounts`: people who can log in | `role`, `name`, `password` hash | `email` |
+| `sessions`: open logins | `account_id`, `expires_ms` | `token_hash` |
 | `order_events`: order history | `order_id`, `event_type`, `occurred_ms` | `once_per_order`: one-time events. `once_per_offer`: each type once per offer |
 
-`due_ms` is the dispatch queue. It is set only while an order is READY without a rider, so the queue survives a restart. Triggers in the [schema](drizzle) write each event in the same transaction as the change.
+`due_ms` is the dispatch queue. It is set only while an order is READY without a rider, so the queue survives a restart. Triggers in the [schema](database/migrations) write each event in the same transaction as the change.
 
 ## The path of one order
 
@@ -53,7 +55,7 @@ flowchart LR
 - **Capacity.** Active orders and open offers both use a slot when a new offer is made.
 - **Silent riders.** After 60 seconds without a ping, a rider loses open offers and orders not yet picked up. Those orders return to the queue.
 
-See [dispatch.js](worker/dispatch.js) and the [race tests](README.md#dispatch-race-tests).
+See [dispatch.js](backend/api/dispatch.js) and the [race tests](README.md#dispatch-race-tests).
 
 ## How location writes scale
 
@@ -62,6 +64,21 @@ See [dispatch.js](worker/dispatch.js) and the [race tests](README.md#dispatch-ra
 - The index `nearby(role, lat, seen_ms)` narrows riders to a latitude band before an exact distance check. It is not a full spatial index.
 - In a local run with 300 orders and 100 riders, 99% of pings finished within 9.09 ms.
 - All writes share one SQLite writer. With many more riders, live locations would move out first, for example to Redis.
+
+## Accounts
+
+The API accepts two kinds of proof. An API client sends a signed token. The website sends a login cookie. [accounts.js](backend/api/accounts.js) turns the cookie into the same role and ID that a token holds, so there is one set of rules for both.
+
+1. **Sign up.** One transaction writes the account and its row in `actors`. The password is stored as a scrypt hash.
+2. **Log in.** The server creates a random key, puts its hash in `sessions` and sends the key as an HttpOnly cookie.
+3. **Every request.** The server looks up the hash. No row, or an expired one, means 401. A change must also come from our own page.
+4. **Log out.** The row is deleted, so a copied cookie stops working, and open live streams of that login close.
+
+Anyone can sign up as a customer. Only an admin adds restaurants and riders, and the first admin is created on the server.
+
+## Local live demo
+
+"Try live demo" is a small extra server ([demo](backend/demo)) for your own computer. It listens on 127.0.0.1 only, does not start with `npm start` and is not on the hosted service. Each visitor gets a private backend process with a temporary database. The runner holds every token, signs the mock payment and plays the roles the visitor has not taken. It moves an order only through the public API, so every rule still applies. One queue per sample handles automatic steps and clicks, so they cannot race. It reads the sample's history through a read-only database connection.
 
 ## Trade-offs
 

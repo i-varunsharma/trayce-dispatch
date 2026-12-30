@@ -16,6 +16,8 @@ Use a single long-running Node 24 service with one persistent volume. The reposi
 4. Configure RADIUS_M=5000 and SURGE_RADIUS_M=8000. Keep documented delay defaults unless operations requests changes. GEMINI_API_KEY is optional. GEMINI_MODEL defaults to gemini-3.5-flash-lite. GEMINI_TIMEOUT_MS defaults to 4000. Verify model entitlement and quota before enabling it. Keep all three credentials in the private environment.
 5. Configure an unbuffered path for event streams with idle timeouts above 15 seconds. Pass Authorization and X-Signature through unchanged and preserve raw payment bytes. A shared reverse proxy can concentrate public rate limits. Forwarded IP headers do not change the quota.
 
+6. Accounts need no extra setting. The `accounts` and `sessions` tables are created at startup in the same DB file. Create the first admin once, from a shell on the service, with `npm run admin -- you@example.com`. Then add restaurants and riders on the website. Login cookies are marked Secure when the proxy sends `X-Forwarded-Proto: https`.
+
 ## Operational checks after authorized deployment
 
 - [ ] Confirm the runtime version, volume mount and public HTTPS URL. Check /health, /docs and /openapi.json without credentials. Readiness returns 503 for an unavailable API writer, inaccessible DB, no successful worker heartbeat within ten seconds or a dispatch job overdue by more than 30 seconds. New processes can briefly report 503 during startup. A pending reservation is counted in queued until assignment. See [Railway health checks](https://docs.railway.com/deployments/healthchecks).
