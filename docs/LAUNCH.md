@@ -8,13 +8,19 @@ Use a single long-running Node 24 service with one persistent volume. The reposi
 - [ ] Run `npm run verify` with Node 24. Inspect the audit output and tail latencies. Check the [performance report](PERFORMANCE.md) for the scope of the measurements.
 - [ ] Confirm authorization to publish and deploy, provider quotas and the expected service and storage costs. Keep all test credentials private.
 
+- [ ] For the revision that renames `dashboard/` to `frontend/`: change Root Directory in the Vercel project from `dashboard` to `frontend` right before the merge. Until then `main` still builds from `dashboard`, and every preview of the new branch fails with "The specified Root Directory "dashboard" does not exist".
+- [ ] Deploy the backend before the dashboard, or together. Every Vercel deployment, previews included, talks to the production backend named in `frontend/vercel.json`. While that backend has no accounts, the simulation and Live order work on a preview, and the login page says that this server does not have accounts yet.
+- [ ] Check that CI is green before merging. Railway deploys `main` without waiting for it, unless "Wait for CI" is turned on.
+
 ## Service configuration
 
 1. Select the repository root, Node 24, one replica, always running, start command `npm start`. Use the host-provided PORT, HOST=0.0.0.0 and health path `/health`. Start with QUEUE_WORKERS=1. The service starts an API writer thread and the dispatch worker automatically. Explicit HOST takes precedence. Without it the presence of a nonempty RAILWAY_PROJECT_ID, RAILWAY_SERVICE_ID or RAILWAY_ENVIRONMENT_ID enables 0.0.0.0. Otherwise even a supplied PORT stays on loopback. Port 0 is for isolated tests. See [Railway variables](https://docs.railway.com/variables/reference).
 2. Mount a persistent volume at `/data` and set DB_FILE=/data/trayce.sqlite. Verify write access to the whole directory for the DB, WAL and shared-memory files. The volume must be mounted at startup. Startup applies migrations before serving requests. Leave build and pre-deploy steps free of database writes. See [Railway volumes](https://docs.railway.com/volumes).
-3. Generate JWT_SECRET privately with at least 32 random characters. Supply the exact evaluator WEBHOOK_SECRET separately. The server rejects missing or identical keys. Do not run local setup in deployment or upload a laptop environment file. EVAL_ENABLED=true is for synthetic evaluation only. The factory dispenses working actor credentials.
+3. Generate JWT_SECRET privately with at least 32 random characters. Supply the exact evaluator WEBHOOK_SECRET separately. The server rejects missing or identical keys. Do not run local setup in deployment or upload a laptop environment file. EVAL_ENABLED=true is for synthetic evaluation only. The factory dispenses working actor credentials. TEST_PAYMENTS_ENABLED=true lets customers with a login check out with a test payment. Without it the website takes no orders. Neither setting switches the other.
 4. Configure RADIUS_M=5000 and SURGE_RADIUS_M=8000. Keep documented delay defaults unless operations requests changes. GEMINI_API_KEY is optional. GEMINI_MODEL defaults to gemini-3.5-flash-lite. GEMINI_TIMEOUT_MS defaults to 4000. Verify model entitlement and quota before enabling it. Keep all three credentials in the private environment.
 5. Configure an unbuffered path for event streams with idle timeouts above 15 seconds. Pass Authorization and X-Signature through unchanged and preserve raw payment bytes. A shared reverse proxy can concentrate public rate limits. Forwarded IP headers do not change the quota.
+
+6. Accounts need no extra setting. The `accounts` and `sessions` tables are created at startup in the same DB file. Create the first admin once, from a shell on the service, with `npm run admin -- you@example.com`. Then add restaurants and riders on the website. Each restaurant then logs in and adds its dishes. Website orders need TEST_PAYMENTS_ENABLED=true. Login cookies are marked Secure when the proxy sends `X-Forwarded-Proto: https`.
 
 ## Operational checks after authorized deployment
 
