@@ -54,6 +54,9 @@ export interface OrderSnapshot {
   updated_at: string;
   rider_location: RiderLocation | null;
   eta_seconds: number | null;
+  /** Orders of people with a login. Ready, but dispatch stopped looking for a rider. Otherwise false. */
+  search_ended: boolean;
+  search_retries_left: number;
 }
 
 /** Forward transitions enforced by backend/api/orders.js. Cancellation is handled separately. */

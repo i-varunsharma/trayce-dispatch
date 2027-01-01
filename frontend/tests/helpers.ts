@@ -15,6 +15,8 @@ export function order(changes: Partial<OrderSnapshot> = {}): OrderSnapshot {
     updated_at: '2026-12-25T10:05:00.000Z',
     rider_location: null,
     eta_seconds: null,
+    search_ended: false,
+    search_retries_left: 3,
     ...changes,
   };
 }

@@ -168,7 +168,8 @@ test('OpenAPI retains routes and describes order, webhook and error requirements
   const published=['/api/eval/actors','/api/orders','/api/payments/webhook','/api/orders/{id}/status','/api/riders/{id}/location',
     '/api/riders/{id}/offers','/api/riders/{id}/offers/{offerId}/accept','/api/orders/{id}','/api/orders/{id}/track',
     '/api/support/ask','/api/admin/delays','/health'];
-  const accounts=['/api/auth/signup','/api/auth/login','/api/auth/logout','/api/auth/me','/api/accounts','/api/orders/{id}/pay'];
+  const accounts=['/api/auth/signup','/api/auth/login','/api/auth/logout','/api/auth/me','/api/accounts','/api/orders/{id}/pay','/api/orders/{id}/search',
+    '/api/restaurants/{id}/menu','/api/restaurants/{id}/menu/{itemId}','/api/riders/{id}/availability'];
   assert.deepEqual(Object.keys(paths).sort(),[...published,...accounts].sort());
   const orders=paths['/api/orders'].post;
   const webhook=paths['/api/payments/webhook'].post;

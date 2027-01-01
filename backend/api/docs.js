@@ -65,18 +65,32 @@ operation('get','/api/admin/delays','Review open orders','Admin. Oldest updates 
   object({orders:array(object({id:string,status:string,age_seconds:integer,...delayFields},['id','status','delay_reason','age_seconds']))}));
 const person=object({name:string,email:{...string,format:'email'},password:{...string,minLength:8,maxLength:128},location:point});
 const account=object({id:string,role:{...string,enum:['customer','restaurant','rider','admin']},name:string,email:string,expires_ms:integer,
-  test_payments:{type:'boolean'},restaurants:array(object({id:string,name:string})),location:point},['id','role','name','email']);
+  test_payments:{type:'boolean'},restaurants:array(object({id:string,name:string})),location:point,online:{type:'boolean'}},['id','role','name','email']);
 const samplePerson={name:'Asha',email:'asha@example.com',password:'a long password',location:samplePoint};
 operation('post','/api/auth/signup','Sign up','Creates a customer account and logs it in with an HttpOnly cookie. Restaurants and riders are added by an admin.',account,
   {public:true,created:true,errors:[403,409],body:person,example:samplePerson});
-operation('post','/api/auth/login','Log in','Sets an HttpOnly cookie for seven days. Ten attempts per minute for one email.',account,
+operation('post','/api/auth/login','Log in','Sets an HttpOnly cookie for seven days. Ten attempts per minute for one email. A browser that has logged in to that email before counts separately, so strangers cannot lock its owner out.',account,
   {public:true,errors:[401,403],body:object({email:string,password:string}),example:{email:'asha@example.com',password:'a long password'}});
-operation('post','/api/auth/logout','Log out','Ends the login on the server and closes its live streams.',object({ok:{type:'boolean'}}));
-operation('get','/api/auth/me','Who am I','The logged-in account. Customers also get the restaurants they can order from, riders their last location.',account);
+operation('post','/api/auth/logout','Log out','Ends the login on the server and closes its live streams. A rider also goes offline.',object({ok:{type:'boolean'}}));
+operation('get','/api/auth/me','Who am I','The logged-in account. Customers also get the restaurants they can order from, riders their last location and whether dispatch counts them as online.',account);
 operation('post','/api/accounts','Add a restaurant or rider','Admin.',account,{created:true,errors:[409],
   body:{...person,properties:{role:{...string,enum:['restaurant','rider']},...person.properties},required:['role',...person.required]},example:{role:'rider',...samplePerson}});
-operation('get','/api/orders','List orders','The caller\'s own orders, open ones first, up to 30. An admin sees everyone\'s, with the delay check.',object({orders:array(receipt)}));
-operation('post','/api/orders/{id}/pay','Pay with a test payment','Customer. No money moves. Works only while EVAL_ENABLED=true. Repeating it is harmless.',receipt,{errors:[409]});
+const shopInfo=object({id:string,name:string,location:point});
+const accountOrder={...receipt,properties:{...receipt.properties,restaurant:shopInfo,
+  search_ended:{type:'boolean',description:'The food is ready, but the search for a rider has ended. Repeat it or cancel the order.'},
+  search_retries_left:{...integer,minimum:0,maximum:3}}};
+operation('post','/api/orders/{id}/search','Search for a rider again','The restaurant or an admin, with a login, after search_ended turns true. Starts one more full search, three times at most.',accountOrder,{errors:[409]});
+operation('get','/api/orders','List orders','The caller\'s own orders, those whose search for a rider ended first, then open ones, up to 30. An admin sees everyone\'s, with the delay check.',object({orders:array(accountOrder)}));
+operation('post','/api/orders/{id}/pay','Pay with a test payment','Customer with a login. No money moves. Works only while TEST_PAYMENTS_ENABLED=true. Repeating it is harmless. An unpaid order that was cancelled stays unpaid and answers 409.',receipt,{errors:[409]});
+operation('post','/api/riders/{id}/availability','Go online or offline','A rider with a login. false stops new offers at once, withdraws an open offer and passes on an order that is not picked up yet. Food already picked up stays with the rider, who keeps sending pings until delivery. Pings never undo it, only true does. Without this call, 60 silent seconds still mean offline. For a rider with a login, GET offers also answers with online, and each offer has restaurant, pickup_distance_m, delivery_area and delivery_distance_m. The area is rounded to about one kilometre. The exact destination comes with the assignment.',
+  object({id:string,available:{type:'boolean'}}),{body:object({available:{type:'boolean'}}),example:{available:false}});
+const dish=object({id:string,name:string,price:money,available:{type:'boolean'}});
+operation('get','/api/restaurants/{id}/menu','Read a menu','A person with a login. Customers see the dishes they can order now. The restaurant and an admin see every dish. To order, a customer sends items as menu_item_id and quantity to POST /api/orders, and the server sets the price. An optional total must match, or the answer is 409 PRICE_CHANGED.',
+  object({restaurant_id:string,items:array(dish)}));
+operation('post','/api/restaurants/{id}/menu','Add a dish','The restaurant, on its own menu. Up to 100 dishes.',dish,
+  {created:true,errors:[409],body:object({name:{...string,maxLength:60},price:money}),example:{name:'Veg thali',price:180}});
+operation('post','/api/restaurants/{id}/menu/{itemId}','Change a dish','The restaurant, on its own menu. Send price, available or both. Orders already placed keep their price.',dish,
+  {body:{type:'object',properties:{price:money,available:{type:'boolean'}},minProperties:1},example:{price:200}});
 operation('get','/health','Readiness','Database and worker readiness, queued jobs and stalled work. HTTP 503 while unavailable.',object({ok:{type:'boolean'},queued:integer,worker:{type:'boolean'},stalled:{type:'boolean'}}),{public:true});
 paths['/health'].get.responses[503]={description:'Database unavailable, worker missing or dispatch stalled',content:{'application/json':{schema:object({ok:{type:'boolean'},queued:{...integer,nullable:true}})}}};
 export const spec={openapi:'3.0.3',info:{title:'Trayce',version:'1.0.0',description:'Dispatch and live tracking API. Evaluation sandbox for synthetic data only.'},

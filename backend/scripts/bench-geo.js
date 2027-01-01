@@ -32,7 +32,7 @@ let plan;
 async function measure(n,mode,old=0) {
   const db=connect(':memory:',true);
   try {
-    db.prepare("INSERT INTO actors VALUES ('c','customer',0,0,0,1,0,0,1),('s','restaurant',0,0,0,1,0,0,1)").all();
+    db.prepare("INSERT INTO actors(id,role,capacity,lat,lng,x,y,z,seen_ms) VALUES ('c','customer',0,0,0,1,0,0,1),('s','restaurant',0,0,0,1,0,0,1)").all();
     let inside=0,latBand=0;
     const actors=[];
     for(let i=0;i<n;i++) {
@@ -41,7 +41,7 @@ async function measure(n,mode,old=0) {
       const point=xyz({lat,lng});
       if(lat<=5000/111000) latBand++;
       if(2-2*point[0]<=(2*Math.sin(5000/12742000))**2) inside++;
-      actors.push(sql(db,`INSERT INTO actors VALUES (?,'rider',1,?,?,?,?,?,${NOW}-?)`,
+      actors.push(sql(db,`INSERT INTO actors(id,role,capacity,lat,lng,x,y,z,seen_ms) VALUES (?,'rider',1,?,?,?,?,?,${NOW}-?)`,
         'r'+i,lat,lng,...point,mode==='offline'?61000:0));
     }
     db.batch(actors);

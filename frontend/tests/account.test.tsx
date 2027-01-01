@@ -2,8 +2,9 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseAccount } from '../src/account/client';
+import { parseAccount, type Dish } from '../src/account/client';
 import { App } from '../src/App';
+import type { OrderSnapshot } from '../src/domain/order';
 import { InvalidResponseError } from '../src/live/api';
 import { frame, order, socket, supportBody } from './helpers';
 
@@ -14,15 +15,26 @@ const PASSWORD = 'a long test password';
 const profile = (role = 'customer', changes: Record<string, unknown> = {}) => ({
   id: 'actor-1', email: `${role}@trayce.test`, name: 'Asha', role, expires_ms: Date.now() + 3_600_000,
   ...(role === 'customer' ? { test_payments: true, restaurants: [{ id: 'shop-1', name: 'Corner Kitchen' }] } : {}),
-  ...(role === 'rider' ? { location: { lat: 28.46, lng: 77.06 } } : {}),
+  ...(role === 'rider' ? { location: { lat: 28.46, lng: 77.06 }, online: false } : {}),
   ...changes,
+});
+const thali: Dish = { id: 'dish-1', name: 'Veg thali', price: 180, available: true };
+const kitchen = { id: 'shop-1', name: 'Corner Kitchen', location: { lat: 28.4691, lng: 77.0636 } };
+const offer = (changes: Record<string, unknown> = {}) => ({
+  offer_id: 'offer-1', order_id: order().id, expires_ms: Date.now() + 30_000, radius_m: 5000, restaurant: kitchen,
+  pickup_distance_m: 1204, delivery_area: { lat: 28.5, lng: 77.09 }, delivery_distance_m: 4285, ...changes,
 });
 const fail = (status: number, code: string) => Response.json({ error: { code, message: code } }, { status });
 
 /** A backend with one possible user. `session` is what the login cookie would say. */
 function server(role = 'customer', loggedIn = false) {
   const state = {
-    session: loggedIn, orders: [] as unknown[], offers: [] as unknown[], me: profile(role),
+    session: loggedIn, orders: [] as object[], offers: [] as unknown[], me: profile(role),
+    /** As the real server keeps them: by idempotency key, with the exact request. */
+    placed: new Map<string, { request: string; order: OrderSnapshot }>(),
+    /** The request arrives, but its answer is lost. */
+    lost: false, online: false,
+    menus: { 'shop-1': [thali], 'shop-2': [], 'actor-1': [thali] } as Record<string, Dish[]>,
     fault: null as ((path: string) => Response | null) | null,
   };
   const calls: { path: string; init: RequestInit; body: Record<string, unknown> }[] = [];
@@ -46,9 +58,23 @@ function server(role = 'customer', loggedIn = false) {
       if (path === '/api/auth/logout') state.session = false;
       else if (!state.session) return fail(401, 'UNAUTHORIZED');
       if (path === '/api/auth/me') return Response.json(state.me);
-      if (path === '/api/orders' && init.method === 'GET') return Response.json({ now: 1, orders: state.orders });
-      if (path === '/api/orders') return Response.json(order({ status: 'PLACED', paid: false }), { status: 201 });
-      if (path.endsWith('/offers')) return Response.json({ offers: state.offers });
+      if (path === '/api/orders' && init.method === 'GET')
+        return Response.json({ orders: state.orders.map((item) => ({ restaurant: kitchen, ...item })) });
+      if (path === '/api/orders') {
+        const key = new Headers(init.headers).get('idempotency-key') ?? '';
+        const request = init.body as string;
+        const entry = state.placed.get(key) ?? {
+          request, order: order({ id: crypto.randomUUID(), status: 'PLACED', paid: false, total: body['total'] as number }),
+        };
+        if (entry.request !== request) return fail(409, 'KEY_CONFLICT');
+        const status = state.placed.has(key) ? 200 : 201;
+        state.placed.set(key, entry);
+        return state.lost ? new Response('', { status: 502 }) : Response.json(entry.order, { status });
+      }
+      const shop = /^\/api\/restaurants\/([^/]+)\/menu/.exec(path)?.[1];
+      if (shop && init.method === 'GET') return Response.json({ restaurant_id: shop, items: state.menus[shop] ?? [] });
+      if (path.endsWith('/availability')) state.online = body['available'] as boolean;
+      if (path.endsWith('/offers')) return Response.json({ online: state.online, offers: state.online ? state.offers : [] });
       if (path.endsWith('/track')) return link.open(init.signal as AbortSignal);
       return Response.json({ ok: true });
     };
@@ -128,6 +154,14 @@ describe('logging in', () => {
     }
     expect(document.body.innerHTML).not.toContain(PASSWORD);
     expect(localStorage.length + sessionStorage.length).toBe(0);
+  });
+
+  it('says when the server is an older one without accounts', async () => {
+    server().state.fault = () => fail(401, 'UNAUTHORIZED');
+    open();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await logIn();
+    expect((await screen.findByRole('alert')).textContent).toContain('does not have accounts yet');
   });
 
   it('says when the server is not running', async () => {
@@ -221,8 +255,13 @@ describe('logged in', () => {
   it('places one order for a double click, and reuses its key after a lost answer', async () => {
     const { state, calls, changes } = server('customer', true);
     open();
-    const button = await screen.findByRole('button', { name: /^Order a veg thali/ });
+    const add = await screen.findByRole('button', { name: 'Add one Veg thali' });
+    const button = screen.getByRole('button', { name: 'Order' });
+    await userEvent.click(button);
+    await userEvent.click(add);
     const placed = () => calls.filter(({ path, init }) => path === '/api/orders' && init.method === 'POST');
+    // An empty order was not sent.
+    expect(placed()).toHaveLength(0);
     state.fault = (path) => (path === '/api/orders' ? new Response('', { status: 502 }) : null);
     await userEvent.dblClick(button);
     await waitFor(() => { expect(button.getAttribute('aria-disabled')).toBe('false'); });
@@ -235,10 +274,230 @@ describe('logged in', () => {
     expect(key(0)).toMatch(/^[0-9a-f-]{36}$/);
     // Paid right after the order exists.
     expect(changes().filter((path) => path.endsWith('/pay'))).toHaveLength(1);
+    // The order exists, so the page starts an empty one. The same dish again is a new order.
+    expect(await screen.findByText('Choose at least one dish.')).toBeTruthy();
+    await userEvent.click(add);
     await waitFor(() => { expect(button.getAttribute('aria-disabled')).toBe('false'); });
     await userEvent.click(button);
     await waitFor(() => { expect(placed()).toHaveLength(3); });
     expect(key(2)).not.toBe(key(0));
+  });
+
+  describe('when the answer to an order is lost', () => {
+    const two = [{ id: 'shop-1', name: 'Corner Kitchen' }, { id: 'shop-2', name: 'New Place' }];
+    async function shopping() {
+      const all = server('customer', true);
+      all.state.me = profile('customer', { restaurants: two });
+      all.state.menus['shop-2'] = [{ ...thali, id: 'dish-9', name: 'Lassi', price: 60 }];
+      open();
+      /** Chooses one dish at a restaurant and orders it. */
+      const order = async (shop: string, dish: string) => {
+        await userEvent.selectOptions(screen.getByLabelText('Restaurant'), shop);
+        await userEvent.click(await screen.findByRole('button', { name: `Add one ${dish}` }));
+        await userEvent.click(screen.getByRole('button', { name: /^Order for/ }));
+      };
+      await screen.findByLabelText('Restaurant');
+      const done = () => screen.findByText('Choose at least one dish.');
+      const paid = () => all.changes().filter((path) => path.endsWith('/pay'));
+      return { ...all, order, done, paid };
+    }
+
+    it('says so, and a second try gets the same order', async () => {
+      const { state, order, done, paid } = await shopping();
+      state.lost = true;
+      await order('Corner Kitchen', 'Veg thali');
+      expect((await screen.findByRole('alert')).textContent).toContain('not clear whether your order arrived');
+      state.lost = false;
+      await userEvent.click(screen.getByRole('button', { name: 'Order for ₹180' }));
+      await done();
+      expect(state.placed.size).toBe(1);
+      expect(paid()).toHaveLength(1);
+    });
+
+    it('lets another restaurant take an order, and still does not repeat the first one', async () => {
+      const { state, order, done, paid } = await shopping();
+      state.lost = true;
+      await order('Corner Kitchen', 'Veg thali');
+      await screen.findByRole('alert');
+      state.lost = false;
+      await order('New Place', 'Lassi');
+      await done();
+      // A new order with its own key. The old key would have been refused with KEY_CONFLICT.
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect([...state.placed.values()].map((entry) => entry.order.total)).toEqual([180, 60]);
+      await order('Corner Kitchen', 'Veg thali');
+      await done();
+      expect(state.placed.size).toBe(2);
+      expect(paid()).toHaveLength(2);
+      // The first order is settled now, so the same dish again is a third one.
+      await order('Corner Kitchen', 'Veg thali');
+      await waitFor(() => { expect(state.placed.size).toBe(3); });
+    });
+
+    it('remembers it after a visit to another view', async () => {
+      const { state, order, done } = await shopping();
+      state.lost = true;
+      await order('Corner Kitchen', 'Veg thali');
+      await screen.findByRole('alert');
+      state.lost = false;
+      await userEvent.click(screen.getByRole('radio', { name: 'Browser simulation' }));
+      await userEvent.click(await screen.findByRole('button', { name: 'My account' }));
+      await screen.findByLabelText('Restaurant');
+      await order('Corner Kitchen', 'Veg thali');
+      await done();
+      expect(state.placed.size).toBe(1);
+    });
+
+    it.each([
+      ['was paid from the list', { paid: true }, 180],
+      ['was cancelled', { status: 'CANCELLED' }, 180],
+      ['cost more than the menu does now', {}, 150],
+    ] as const)('does not pay or repeat an order that %s', async (_, change, price) => {
+      const { state, order, paid } = await shopping();
+      state.lost = true;
+      await order('Corner Kitchen', 'Veg thali');
+      await screen.findByRole('alert');
+      state.lost = false;
+      for (const entry of state.placed.values()) entry.order = { ...entry.order, ...change };
+      state.menus['shop-1'] = [{ ...thali, price }];
+      await userEvent.click(await screen.findByRole('button', { name: `Order for ₹${price}` }, { timeout: 4000 }));
+      await waitFor(() => { expect(screen.getByRole('alert').textContent).toContain('had arrived after all'); });
+      expect(state.placed.size).toBe(1);
+      expect(paid()).toHaveLength(0);
+      // Pressing again is now a decision to order once more, at the price on the button.
+      await userEvent.click(screen.getByRole('button', { name: `Order for ₹${price}` }));
+      await waitFor(() => { expect(paid()).toHaveLength(1); });
+      expect([...state.placed.values()].map((entry) => entry.order.total)).toEqual([180, price]);
+    });
+  });
+
+  it('sends dishes and quantities, never prices, with the total on screen', async () => {
+    const { state, calls } = server('customer', true);
+    state.menus['shop-1'] = [thali, { id: 'dish-2', name: 'Lassi', price: 59.99, available: true }];
+    open();
+    await userEvent.click(await screen.findByRole('button', { name: 'Add one Veg thali' }));
+    for (let i = 0; i < 4; i++) await userEvent.click(screen.getByRole('button', { name: 'Add one Lassi' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove one Lassi' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Order for ₹359.97' }));
+    await waitFor(() => {
+      expect(calls.find(({ path, init }) => path === '/api/orders' && init.method === 'POST')?.body).toEqual({
+        restaurant_id: 'shop-1', total: 359.97,
+        items: [{ menu_item_id: 'dish-1', quantity: 1 }, { menu_item_id: 'dish-2', quantity: 3 }],
+      });
+    });
+  });
+
+  it('shows the new price after a refusal, and sends it as a new order', async () => {
+    const { state, calls } = server('customer', true);
+    open();
+    await userEvent.click(await screen.findByRole('button', { name: 'Add one Veg thali' }));
+    state.menus['shop-1'] = [{ ...thali, price: 200 }];
+    state.fault = (path) => (path === '/api/orders' && calls.at(-1)?.init.method === 'POST' ? fail(409, 'PRICE_CHANGED') : null);
+    await userEvent.click(screen.getByRole('button', { name: 'Order for ₹180' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('A price on this menu has just changed');
+    // The dish stays chosen. Nothing was ordered at a price the customer had not seen.
+    const again = await screen.findByRole('button', { name: 'Order for ₹200' });
+    state.fault = null;
+    await userEvent.click(again);
+    await screen.findByText('Choose at least one dish.');
+    const sent = calls.filter(({ path, init }) => path === '/api/orders' && init.method === 'POST');
+    expect(sent.map(({ body }) => body['total'])).toEqual([180, 200]);
+    const keys = sent.map(({ init }) => new Headers(init.headers).get('idempotency-key'));
+    expect(keys[1]).not.toBe(keys[0]);
+  });
+
+  it('switches to another restaurant with an empty order', async () => {
+    const { state } = server('customer', true);
+    state.me = profile('customer', { restaurants: [{ id: 'shop-1', name: 'Corner Kitchen' }, { id: 'shop-2', name: 'New Place' }] });
+    open();
+    await userEvent.click(await screen.findByRole('button', { name: 'Add one Veg thali' }));
+    await userEvent.selectOptions(screen.getByLabelText('Restaurant'), 'New Place');
+    expect(await screen.findByText('This restaurant has no dishes on its menu right now.')).toBeTruthy();
+    await userEvent.selectOptions(screen.getByLabelText('Restaurant'), 'Corner Kitchen');
+    await screen.findByRole('button', { name: 'Add one Veg thali' });
+    expect(screen.getByRole('button', { name: 'Order' }).getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('lets a restaurant add a dish, change a price and switch a dish off', async () => {
+    const { state, calls } = server('restaurant', true);
+    open();
+    await userEvent.click(await screen.findByText('Edit your menu'));
+    await userEvent.type(screen.getByLabelText('New dish'), 'Lassi');
+    await userEvent.type(screen.getByLabelText('Price in ₹'), '59.99');
+    state.fault = (path) => (path.endsWith('/menu') && calls.at(-1)?.init.method === 'POST' ? fail(409, 'ITEM_EXISTS') : null);
+    await userEvent.click(screen.getByRole('button', { name: 'Add dish' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('already on your menu');
+    expect(screen.getByLabelText<HTMLInputElement>('New dish').value).toBe('Lassi');
+    state.fault = null;
+    await userEvent.click(screen.getByRole('button', { name: 'Add dish' }));
+    expect(await screen.findByText('Lassi is on your menu.')).toBeTruthy();
+    const row = within(screen.getByRole('form', { name: 'Veg thali' }));
+    await userEvent.clear(row.getByLabelText('Price ₹'));
+    await userEvent.type(row.getByLabelText('Price ₹'), '200{Enter}');
+    await waitFor(() => { expect(calls.filter(({ path }) => path.endsWith('/menu/dish-1'))).toHaveLength(1); });
+    await waitFor(() => { expect(row.getByRole('button').getAttribute('aria-disabled')).toBe('false'); });
+    await userEvent.click(row.getByRole('checkbox', { name: 'On the menu' }));
+    await waitFor(() => { expect(calls.filter(({ path }) => path.endsWith('/menu/dish-1'))).toHaveLength(2); });
+    expect(calls.filter(({ init }) => init.method === 'POST').map(({ path, body }) => [path, body]).slice(1)).toEqual([
+      ['/api/restaurants/actor-1/menu', { name: 'Lassi', price: 59.99 }],
+      ['/api/restaurants/actor-1/menu/dish-1', { price: 200 }],
+      ['/api/restaurants/actor-1/menu/dish-1', { available: false }],
+    ]);
+  });
+
+  it.each(['restaurant', 'admin'])('shows a %s that no rider was found, and repeats the search', async (role) => {
+    const { state, changes } = server(role, true);
+    state.orders = [{ ...order({ search_ended: true, search_retries_left: 2 }), delay: null }];
+    state.fault = (path) => {
+      if (path.endsWith('/search')) state.orders = [{ ...order({ search_retries_left: 1 }), delay: null }];
+      return null;
+    };
+    open();
+    expect(await screen.findByText('No rider found')).toBeTruthy();
+    await userEvent.dblClick(screen.getByRole('button', { name: /^Search again \(2 left\)/ }));
+    expect(await screen.findByText('Needs rider')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Search again/ })).toBeNull();
+    expect(changes()).toEqual([`/api/orders/${order().id}/search`]);
+  });
+
+  it('offers no fourth search, but still a way to cancel', async () => {
+    const { state } = server('restaurant', true);
+    state.orders = [{ ...order({ search_ended: true, search_retries_left: 0 }), delay: null }];
+    open();
+    expect(await screen.findByText('No rider found')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Search again/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /^Cancel/ })).toBeTruthy();
+  });
+
+  it('tells a customer that the search ended, without controls that are not theirs', async () => {
+    const { state, link } = server('customer', true);
+    state.orders = [order({ search_ended: true })];
+    open();
+    expect(await screen.findByText('No rider found')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^(Search again|Cancel)/ })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: /^Track/ }));
+    act(() => { link.send(frame(order())); });
+    const panel = within(await screen.findByRole('complementary', { name: 'Order details' }));
+    expect(panel.getByText(/Looking for the nearest rider/)).toBeTruthy();
+    act(() => { link.send(frame(order({ search_ended: true }))); });
+    expect(await panel.findByText(/the search has ended/)).toBeTruthy();
+  });
+
+  it('cancels only after a second, separate click', async () => {
+    const { state, calls } = server('customer', true);
+    state.orders = [order({ status: 'ACCEPTED' })];
+    open();
+    await userEvent.dblClick(await screen.findByRole('button', { name: /^Cancel/ }));
+    const keep = screen.getByRole('button', { name: /^Keep order/ });
+    expect(keep).toBe(document.activeElement);
+    await userEvent.click(keep);
+    const cancel = screen.getByRole('button', { name: /^Cancel/ });
+    expect(cancel).toBe(document.activeElement);
+    const sent = () => calls.filter(({ path }) => path.endsWith('/status')).map(({ body }) => body);
+    expect(sent()).toEqual([]);
+    await userEvent.click(cancel);
+    await userEvent.click(screen.getByRole('button', { name: /^Cancel it/ }));
+    await waitFor(() => { expect(sent()).toEqual([{ status: 'CANCELLED' }]); });
   });
 
   it('takes one step for a double click, even when the next button appears at once', async () => {
@@ -288,7 +547,7 @@ describe('logged in', () => {
     open();
     expect(await screen.findByText(/No restaurant has joined yet/)).toBeTruthy();
     state.me = profile('customer', { restaurants });
-    expect(await screen.findByRole('button', { name: /^Order a veg thali/ }, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Add one Veg thali' }, { timeout: 5000 })).toBeTruthy();
   });
 
   it('lets an admin add a rider, and says who can now log in', async () => {
@@ -316,30 +575,109 @@ describe('logged in', () => {
 
   it('puts a rider online only on request, and accepts the offer shown', async () => {
     const { state, changes } = server('rider', true);
-    state.offers = [{ offer_id: 'offer-1', order_id: order().id, expires_ms: Date.now() + 30_000, radius_m: 1000 }];
+    state.offers = [offer()];
     open();
+    const online = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Go online' });
+    expect([online.checked, changes()]).toEqual([false, []]);
+    await userEvent.click(online);
     const accept = await screen.findByRole('button', { name: 'Accept' });
-    expect(changes()).toEqual([]);
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Go online' }));
-    await waitFor(() => { expect(changes()).toEqual(['/api/riders/actor-1/location']); });
+    expect(online.checked).toBe(true);
+    expect(changes()).toEqual(['/api/riders/actor-1/availability', '/api/riders/actor-1/location']);
     await userEvent.click(accept);
     await waitFor(() => { expect(changes()).toContain('/api/riders/actor-1/offers/offer-1/accept'); });
     expect(screen.queryByRole('button', { name: /decline/i })).toBeNull();
   });
 
+  it('tells the server at once when a rider goes offline, and sends no more positions', async () => {
+    const { state, calls, changes } = server('rider', true);
+    state.me = profile('rider', { online: true });
+    state.online = true;
+    state.offers = [offer()];
+    open();
+    // Still online from before, for example after a reload, so the switch says so.
+    const online = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Go online' });
+    expect(online.checked).toBe(true);
+    await screen.findByRole('button', { name: 'Accept' });
+    await userEvent.click(online);
+    await waitFor(() => { expect(online.checked).toBe(false); });
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(calls.find(({ path }) => path.endsWith('/availability'))?.body).toEqual({ available: false });
+    const before = changes().length;
+    const polls = () => calls.filter(({ path }) => path.endsWith('/offers')).length;
+    const seen = polls();
+    await waitFor(() => { expect(polls()).toBeGreaterThan(seen + 1); }, { timeout: 6000 });
+    expect(changes()).toHaveLength(before);
+  }, 10_000);
+
+  it('shows the choice at once, and switches back when the server does not confirm it', async () => {
+    const { state } = server('rider', true);
+    state.me = profile('rider', { online: true });
+    state.online = true;
+    let answer = (): void => undefined;
+    const real = fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/availability')) return real(url, init);
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return new Response('', { status: 502 });
+    });
+    open();
+    const online = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Go online' });
+    await userEvent.click(online);
+    expect(online.checked).toBe(false);
+    expect(screen.getByText('Telling the server…')).toBeTruthy();
+    answer();
+    expect((await screen.findByRole('alert')).textContent).toContain('did not answer');
+    expect(online.checked).toBe(true);
+    // Another browser of the same rider went offline.
+    state.online = false;
+    await waitFor(() => { expect(online.checked).toBe(false); }, { timeout: 4000 });
+  });
+
+  it('keeps sending the position of an offline rider who still carries food', async () => {
+    const { state, changes } = server('rider', true);
+    state.orders = [order({ status: 'PICKED_UP', rider_id: 'actor-1' })];
+    open();
+    expect(await screen.findByText(/still shared until you deliver/)).toBeTruthy();
+    await waitFor(() => { expect(changes()).toEqual(['/api/riders/actor-1/location']); }, { timeout: 4000 });
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Go online' }).checked).toBe(false);
+  });
+
+  it('shows a rider the trip before accepting, and the exact place only afterwards', async () => {
+    const { state } = server('rider', true);
+    state.online = true;
+    state.offers = [offer()];
+    open();
+    const text = (await screen.findByText(/^Offer for/)).textContent;
+    expect(text).toContain('Pick up at Corner Kitchen, Sector 29, 1.2 km from you. Then about 4.3 km to the Cyber City area.');
+    expect(text).not.toMatch(/\d\d\.\d{2}/);
+    state.offers = [];
+    state.orders = [order({ rider_id: 'actor-1', delivery_location: { lat: 28.49512, lng: 77.08783 } })];
+    const row = within(await screen.findByRole('row', { name: /Corner Kitchen/ }, { timeout: 4000 }));
+    expect(row.getByText('Corner Kitchen, Sector 29')).toBeTruthy();
+    expect(row.getByText('(28.4951, 77.0878)').parentElement?.textContent).toBe('Cyber City (28.4951, 77.0878)');
+  });
+
+  // The last column is who may cancel, as in changeStatus() in backend/api/orders.js.
   it.each([
-    ['customer', order({ status: 'PLACED' }), null],
-    ['customer', order({ status: 'PLACED', paid: false }), /^Pay/],
-    ['restaurant', order({ status: 'PLACED', paid: false }), null],
-    ['restaurant', order({ status: 'PLACED' }), /^Accept order/],
-    ['rider', order({ status: 'PICKED_UP', rider_id: 'actor-1' }), /^Deliver/],
-    ['admin', order({ status: 'ACCEPTED' }), null],
-  ])('offers a %s only its own next step', async (role, current, step) => {
+    ['customer', order({ status: 'PLACED' }), null, true],
+    ['customer', order({ status: 'PLACED', paid: false }), /^Pay/, true],
+    ['customer', order({ status: 'READY' }), null, false],
+    ['restaurant', order({ status: 'PLACED', paid: false }), null, true],
+    ['restaurant', order({ status: 'PLACED' }), /^Accept order/, true],
+    ['restaurant', order({ status: 'READY' }), null, true],
+    ['restaurant', order({ status: 'PICKED_UP' }), null, false],
+    ['rider', order({ status: 'READY', rider_id: 'actor-1' }), /^Pick up/, false],
+    ['rider', order({ status: 'PICKED_UP', rider_id: 'actor-1' }), /^Deliver/, false],
+    ['admin', order({ status: 'ACCEPTED' }), null, true],
+    ['admin', order({ status: 'READY' }), null, true],
+    ['admin', order({ status: 'DELIVERED' }), null, false],
+  ])('offers a %s only its own next step', async (role, current, step, cancels) => {
     const { state } = server(role, true);
     state.orders = [{ ...current, delay: null }];
     open();
     const row = within((await screen.findAllByRole('row'))[1] as HTMLElement);
     const names = row.queryAllByRole('button').map((button) => button.textContent);
-    expect(names.filter((name) => !name.startsWith('Track'))).toEqual(step ? [expect.stringMatching(step)] : []);
+    expect(names.filter((name) => !/^(Track|Cancel)/.test(name))).toEqual(step ? [expect.stringMatching(step)] : []);
+    expect(names.some((name) => name.startsWith('Cancel'))).toBe(cancels);
   });
 });

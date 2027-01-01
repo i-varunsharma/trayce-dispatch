@@ -28,10 +28,11 @@ flowchart LR
 
 | Table | Key columns | Unique indexes |
 | --- | --- | --- |
-| `actors`: customers, restaurants, riders | `role`, `capacity`, `lat`, `lng`, `seen_ms` | `id` |
-| `orders` | `status`, `total`, `rider_id`, `due_ms` | `(customer_id, idem)`, `payment_id`, `accepted_offer` |
+| `actors`: customers, restaurants, riders | `role`, `account`, `capacity`, `lat`, `lng`, `seen_ms`, `available` | `id` |
+| `orders` | `status`, `account`, `total`, `rider_id`, `due_ms`, `search_retries` | `(customer_id, idem)`, `payment_id`, `accepted_offer` |
 | `offers`: every offer to a rider | `order_id`, `rider_id`, `state`, `expires_ms` | `one_open`: one PENDING per order. `one_winner`: one ACCEPTED per order |
 | `accounts`: people who can log in | `role`, `name`, `password` hash | `email` |
+| `menu_items`: what a restaurant sells | `restaurant_id`, `name`, `price`, `available` | `(restaurant_id, name)` |
 | `sessions`: open logins | `account_id`, `expires_ms` | `token_hash` |
 | `order_events`: order history | `order_id`, `event_type`, `occurred_ms` | `once_per_order`: one-time events. `once_per_offer`: each type once per offer |
 
@@ -43,7 +44,7 @@ flowchart LR
 2. **Pay.** The webhook signature must be valid and at most five minutes old, and the amount must equal the total. Each payment ID works once.
 3. **Prepare.** The restaurant can accept only a paid order. Marking it READY sets `due_ms` in the same update.
 4. **Offer.** The dispatch thread picks the nearest rider who was seen in the last 60 seconds and has a free slot, within 5 km of the restaurant or further when that shop is busy. Riders not yet offered this order come first.
-5. **Accept.** The rider has 30 seconds, then the offer moves on. If nobody is free, dispatch retries after 1.5 seconds. After five minutes it stops and the order needs manual help.
+5. **Accept.** The rider has 30 seconds, then the offer moves on. If nobody is free, dispatch retries after 1.5 seconds. After five minutes it stops. The restaurant or an admin can then cancel the order or, on website orders, search again up to three times.
 6. **Deliver.** The rider marks PICKED_UP, then DELIVERED. The customer sees status, location and ETA through server-sent events.
 
 ## Stopping double assignment and late accepts
@@ -54,6 +55,7 @@ flowchart LR
 - **Unique indexes are the safety net.** Even a code bug cannot give an order two accepted offers.
 - **Capacity.** Active orders and open offers both use a slot when a new offer is made.
 - **Silent riders.** After 60 seconds without a ping, a rider loses open offers and orders not yet picked up. Those orders return to the queue.
+- **Riders who switch off.** A rider with a login can also go offline by choice, which sets `available` to 0. Every check above then treats them like a silent rider, but at once. A late ping cannot undo it, because pings never write this column.
 
 See [dispatch.js](backend/api/dispatch.js) and the [race tests](README.md#dispatch-race-tests).
 
@@ -76,9 +78,19 @@ The API accepts two kinds of proof. An API client sends a signed token. The webs
 
 Anyone can sign up as a customer. Only an admin adds restaurants and riders, and the first admin is created on the server.
 
+**Two sides.** Anyone can create evaluation actors while `EVAL_ENABLED=true`, so they must not reach real people. `account` is 1 for a person with a login and 0 for an evaluation actor, and an order copies it from its customer. Creating, offering, accepting, reading and support all compare it. A token whose ID belongs to a person with a login is refused.
+
+**Prices.** An evaluation order states its own price, as the published API says. A person with a login sends dish IDs and quantities, and the server adds up its own menu. The total on the customer's screen travels along only to be compared.
+
+**What a rider may see.** `delivery_location` is sent only to the customer, the restaurant, an admin and the rider who has the order. An offer carries the restaurant, and the destination rounded to 0.01 degrees, about a kilometre. The delivery distance is measured to that rounded point, so it gives nothing more away.
+
+**Payments.** A signed webhook is real money, so it is recorded even after a cancellation. A test payment is not, so its single UPDATE accepts only a PLACED order.
+
+**Login limits.** Ten attempts a minute for one email stop guessing, but a stranger could use them up on purpose. After a successful login the browser therefore also gets a signed device cookie for that email. It opens nothing. It only gives that browser its own count.
+
 ## Local live demo
 
-"Try live demo" is a small extra server ([demo](backend/demo)) for your own computer. It listens on 127.0.0.1 only, does not start with `npm start` and is not on the hosted service. Each visitor gets a private backend process with a temporary database. The runner holds every token, signs the mock payment and plays the roles the visitor has not taken. It moves an order only through the public API, so every rule still applies. One queue per sample handles automatic steps and clicks, so they cannot race. It reads the sample's history through a read-only database connection.
+"Try live demo" is a small extra server ([demo](backend/demo)) for your own computer. It listens on 127.0.0.1 only, does not start with `npm start` and is not on the hosted service. Each visitor gets a private backend process with a temporary database. The runner holds every token, signs the mock payment and plays the roles the visitor has not taken. It moves an order only through the public API, so every rule still applies. One queue per sample handles automatic steps and clicks, so they cannot race. It reads the sample's history through a read-only database connection. At the end a sample deletes its own database files by name and then the empty folder. Its backend refuses to start in any folder that the runner did not make.
 
 ## Trade-offs
 

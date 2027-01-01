@@ -8,7 +8,7 @@ import { Notice } from './ui';
 
 const MIN_PASSWORD = 8;
 
-function Field({ label, hint, id, ...input }: { label: string; hint?: string; id: string } & ComponentProps<'input'>) {
+export function Field({ label, hint, id, ...input }: { label: string; hint?: string; id: string } & ComponentProps<'input'>) {
   return (
     <div className="space-y-1.5">
       <label htmlFor={id} className="block text-sm font-medium">
@@ -69,7 +69,7 @@ function Area({ label }: { label: string }) {
   );
 }
 
-function values(event: SubmitEvent<HTMLFormElement>): (name: string) => string {
+export function values(event: SubmitEvent<HTMLFormElement>): (name: string) => string {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   return (name) => {

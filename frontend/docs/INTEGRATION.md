@@ -2,7 +2,7 @@
 
 What the dashboard uses from the Trayce backend, how the hosted page reaches it, and what the backend would need before a real fleet view is possible. **No backend file was modified.** Every suggested backend change is a proposal for after the competition deadline. The current dashboard needs none of them.
 
-Written on 25 December 2026. On 30 December the backend gained accounts, and `vercel.json` now also forwards their endpoints. The [dashboard README](../README.md#deploy-on-vercel) has the current list.
+Written on 25 December 2026. Since then the backend gained accounts and menus, and `vercel.json` now also forwards their endpoints. The [dashboard README](../README.md#deploy-on-vercel) has the current list.
 
 ## Used today
 
@@ -34,7 +34,7 @@ The dashboard therefore calls its own domain, and [`vercel.json`](../vercel.json
 
 Two side effects:
 
-- **Shared quotas.** The backend counts per-peer limits by socket address. Behind a proxy, many visitors look like one peer and share its limit of 60,000 authenticated requests a minute. The limits per customer (2,400 requests and 30 support questions a minute) are unaffected.
+- **Shared quotas.** The backend counts per-peer limits by socket address. Behind a proxy, many visitors look like one peer and share its limit of 60,000 authenticated requests a minute. The limits per customer (2,400 requests and 30 support questions a minute) are unaffected. Logins from browsers that are new to an email share 120 a minute, and sign-ups another 120.
 - **Long streams.** Vercel documents a 120-second limit on proxied requests and does not say how it treats streams. If it ends one, the client reconnects and the header reads "Reconnecting" for about a second. Still unproved: the longest single stream so far ran for about 86 seconds.
 
 ### Check after the first deployment
@@ -111,6 +111,6 @@ Adding fields or endpoints leaves the published contract intact. Renaming or rem
 
 ## Deployment side effects
 
-- The backend tests run `backend/tests` and `ai/tests`, so they do not pick up the dashboard's tests. CI does not run the dashboard's checks either.
+- The backend tests run `backend/tests` and `ai/tests`, so they do not pick up the dashboard's tests. CI runs both, as two separate jobs.
 - Railway deploys automatically from `main`, so every push redeploys the backend, even when only documentation or `frontend/` changed. A watch path that excludes `frontend/` would avoid that.
 - The Railway service was seen to stop after some minutes without traffic, and its first answer after waking was a 503 from `/health`. An external cron job now requests `/health` every two minutes. After 13 minutes with no other traffic from us, the first request answered 200.

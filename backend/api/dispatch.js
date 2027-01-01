@@ -1,7 +1,11 @@
-import {sql, one, rows, check, uid, NOW, delay} from './common.js';
-import {orderJson} from './orders.js';
+import {sql, one, rows, check, uid, NOW, delay, meters} from './common.js';
+import {accountOnly,allow} from './auth.js';
+import {SEARCH_RETRIES,orderJson,owner} from './orders.js';
 
 const offlineCutoff=`${NOW}-60000`;
+// Offline means silent for 60 seconds, or offline by the rider's own choice.
+const online=`(r.seen_ms>${offlineCutoff} AND r.available=1)`;
+const offline=`(r.seen_ms<=${offlineCutoff} OR r.available=0)`;
 const activeLoad=`(SELECT count(*) FROM orders busy
   WHERE busy.rider_id=r.id AND busy.status IN ('READY','PICKED_UP'))`;
 const held=`(SELECT count(*) FROM offers h WHERE h.rider_id=r.id
@@ -22,11 +26,11 @@ const compatible=`CASE WHEN r.capacity=2 AND EXISTS (
 async function recoverOffline(db,limit) {
   const stale=await rows(db,`SELECT p.order_id AS id,p.id AS offer_id
     FROM offers p INDEXED BY one_open JOIN actors r ON r.id=p.rider_id
-    WHERE p.state='PENDING' AND p.expires_ms>${NOW} AND r.seen_ms<=${offlineCutoff}
+    WHERE p.state='PENDING' AND p.expires_ms>${NOW} AND ${offline}
     UNION ALL
     SELECT o.id,o.accepted_offer
     FROM orders o INDEXED BY ready_assignments JOIN actors r ON r.id=o.rider_id
-    WHERE o.status='READY' AND o.rider_id IS NOT NULL AND r.seen_ms<=${offlineCutoff}
+    WHERE o.status='READY' AND o.rider_id IS NOT NULL AND ${offline}
     LIMIT ?`,limit);
   if(!stale.length) return;
   const tasks=[];
@@ -36,7 +40,7 @@ async function recoverOffline(db,limit) {
     tasks.push(
       sql(db,`UPDATE offers SET state='CANCELLED'
         WHERE id=? AND order_id=?
-          AND EXISTS (SELECT 1 FROM actors r WHERE r.id=offers.rider_id AND r.seen_ms<=${offlineCutoff})
+          AND EXISTS (SELECT 1 FROM actors r WHERE r.id=offers.rider_id AND ${offline})
           AND EXISTS (SELECT 1 FROM orders o WHERE o.id=offers.order_id AND o.status='READY'
             AND ((offers.state='PENDING' AND o.rider_id IS NULL)
               OR (offers.state='ACCEPTED' AND o.accepted_offer=offers.id AND o.rider_id=offers.rider_id)))`,
@@ -58,9 +62,10 @@ const freeJob=`NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id
 
 // The current search began when the last assignment was revoked, otherwise when
 // the food became ready. An expired or withdrawn offer never restarts it.
-const searchAge=`${NOW}-coalesce((SELECT e.occurred_ms FROM order_events e
+// searchAgain() does, and only on orders between people with a login.
+const searchAge=`${NOW}-max(coalesce((SELECT e.occurred_ms FROM order_events e
   WHERE e.order_id=o.id AND e.event_type='RIDER_ASSIGNMENT_REVOKED'
-  ORDER BY e.id DESC LIMIT 1),o.ready_ms)`;
+  ORDER BY e.id DESC LIMIT 1),o.ready_ms),coalesce(o.search_started_ms,0))`;
 
 async function surgeShops(db,jobs,normal,surge) {
   const active=new Set();
@@ -77,7 +82,7 @@ async function surgeShops(db,jobs,normal,surge) {
     if(waiting<3) continue;
     const {slots}=await one(db,`SELECT coalesce(sum(max(0,r.capacity-${activeLoad}-${held})),0) slots
       FROM actors s JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
-      WHERE s.id=? AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?`,
+      WHERE s.id=? AND r.account=s.account AND ${online} AND ${distance2}<=?`,
       band,band,shop,(2*Math.sin(normal/12742000))**2);
     if(waiting>slots) active.add(shop);
   }
@@ -138,8 +143,8 @@ export async function drain(env,batchSize=12,expedite=false) {
         SELECT ?,o.id,r.id,'PENDING',${NOW},${NOW}+30000,?
         FROM orders o JOIN actors s ON s.id=o.restaurant_id
         JOIN actors r ON r.role='rider' AND r.lat BETWEEN s.lat-? AND s.lat+?
-        WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms=?
-          AND r.seen_ms>${offlineCutoff} AND ${distance2}<=?
+        WHERE o.id=? AND o.status='READY' AND o.rider_id IS NULL AND o.due_ms=? AND r.account=o.account
+          AND ${online} AND ${distance2}<=?
           AND ${searchAge}<? AND ${activeLoad}+${held}<r.capacity
           AND NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id AND p.state='PENDING')
         ORDER BY coalesce((SELECT max(prev.created_ms) FROM offers prev
@@ -160,11 +165,25 @@ export async function drain(env,batchSize=12,expedite=false) {
   return due.length;
 }
 
-export async function offersFor(db,rider) {
-  return {offers:await rows(db,`SELECT p.id AS offer_id,p.order_id,p.expires_ms,p.radius_m
-    FROM offers p JOIN orders o ON o.id=p.order_id
+// About one kilometre. Enough to judge a trip, too little to find a door.
+const area=({lat,lng})=>({lat:Math.round(lat*100)/100,lng:Math.round(lng*100)/100});
+/** A rider with a login also sees what the trip looks like. The exact destination needs an assignment, see owner(). */
+export async function offersFor(db,a) {
+  const open=(more='',join='')=>rows(db,`SELECT p.id AS offer_id,p.order_id,p.expires_ms,p.radius_m${more}
+    FROM offers p JOIN orders o ON o.id=p.order_id ${join}
     WHERE p.rider_id=? AND p.state='PENDING' AND p.expires_ms>${NOW}
-      AND o.status='READY' AND o.rider_id IS NULL ORDER BY p.created_ms`,rider)};
+      AND o.status='READY' AND o.rider_id IS NULL ORDER BY p.created_ms`,a.sub);
+  if(!a.account) return {offers:await open()};
+  const me=await one(db,`SELECT r.lat,r.lng,${online} AS online FROM actors r WHERE r.id=?`,a.sub);
+  if(!me.online) return {online:false,offers:[]};
+  const found=await open(',s.id,n.name,s.lat,s.lng,o.lat AS drop_lat,o.lng AS drop_lng',
+    'JOIN actors s ON s.id=o.restaurant_id JOIN accounts n ON n.id=s.id');
+  return {online:true,offers:found.map(({id,name,lat,lng,drop_lat,drop_lng,...offer})=>{
+    const shop={lat,lng},drop=area({lat:drop_lat,lng:drop_lng});
+    // Measured to the rounded point, so that the distance gives nothing more away.
+    return {...offer,restaurant:{id,name,location:shop},pickup_distance_m:Math.round(meters(me,shop)),
+      delivery_area:drop,delivery_distance_m:Math.round(meters(shop,drop))};
+  })};
 }
 export async function accept(db,rider,offer) {
   // Both guards are evaluated under the database write lock. A stale offer,
@@ -172,8 +191,9 @@ export async function accept(db,rider,offer) {
   const [assigned]=await db.batch([
     sql(db,`UPDATE orders SET rider_id=?,accepted_offer=?,due_ms=NULL,updated_ms=${NOW}
       WHERE id=(SELECT p.order_id FROM offers p JOIN actors r ON r.id=p.rider_id
+        JOIN orders o ON o.id=p.order_id AND o.account=r.account
         WHERE p.id=? AND p.rider_id=? AND p.state='PENDING'
-          AND p.expires_ms>${NOW} AND r.seen_ms>${offlineCutoff} AND ${activeLoad}<r.capacity)
+          AND p.expires_ms>${NOW} AND ${online} AND ${activeLoad}<r.capacity)
         AND status='READY' AND rider_id IS NULL RETURNING *`,rider,offer,offer,rider),
     sql(db,`UPDATE offers SET state='ACCEPTED' WHERE id=? AND state='PENDING'
       AND EXISTS(SELECT 1 FROM orders WHERE accepted_offer=? AND rider_id=?)`,offer,offer,rider)
@@ -186,6 +206,23 @@ export async function accept(db,rider,offer) {
     check(false,409,'OFFER_CONFLICT','Offer inactive, rider offline or capacity reached');
   }
   return {...orderJson(o),order_id:o.id,offer_id:offer};
+}
+
+/** One more full search for an order that found no rider. Migration 0009 also enforces the limit. */
+export async function searchAgain(db,a,id) {
+  allow(a,'restaurant','admin');
+  accountOnly(a);
+  owner(a,await one(db,'SELECT * FROM orders WHERE id=?',id));
+  // While an order waits, due_ms is NULL only after its search ended. Two clicks at once start one search.
+  const started=await one(db,`UPDATE orders SET due_ms=${NOW},search_started_ms=${NOW},updated_ms=${NOW},
+      search_retries=search_retries+1
+    WHERE id=? AND status='READY' AND rider_id IS NULL AND due_ms IS NULL AND search_retries<${SEARCH_RETRIES}
+    RETURNING id`,id);
+  if(started) return;
+  const o=await one(db,'SELECT * FROM orders WHERE id=?',id);
+  check(o.status==='READY' && !o.rider_id,409,'NOT_WAITING','This order is not waiting for a rider');
+  check(o.due_ms===null,409,'SEARCH_ACTIVE','The search for a rider is still running');
+  check(false,409,'RETRY_LIMIT',`A search can be repeated ${SEARCH_RETRIES} times`);
 }
 
 // Edge host has no persistent process. Run after sending the response. Each

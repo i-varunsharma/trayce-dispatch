@@ -18,6 +18,8 @@ export interface OrderDetail {
   restaurant: { id: string; name: string | null; location: LatLng | null };
   customer: { id: string; location: LatLng };
   rider: RiderDetail | null;
+  /** Nobody is looking for a rider any more. */
+  searchEnded: boolean;
   etaSeconds: number | null;
   timeline: readonly OrderEvent[];
   /** False when only changes seen during this session are known. */

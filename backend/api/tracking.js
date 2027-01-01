@@ -1,9 +1,10 @@
 import {one, rows, meters, NOW, travelSeconds} from './common.js';
-import {owner,orderJson} from './orders.js';
+import {SEARCH_RETRIES,owner,orderJson,searchEnded} from './orders.js';
 import {classifyDelay,delayColumns} from './delays.js';
 
 const columns=`o.*,s.lat AS shop_lat,s.lng AS shop_lng,
-    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms`;
+    r.lat AS rider_lat,r.lng AS rider_lng,r.seen_ms,${NOW} AS now_ms,
+    (SELECT n.name FROM accounts n WHERE n.id=o.restaurant_id) AS shop_name`;
 const joined=`orders o JOIN actors s ON s.id=o.restaurant_id
     LEFT JOIN actors r ON r.id=o.rider_id`;
 export function terminal(o) { return ['DELIVERED','CANCELLED'].includes(o.status); }
@@ -13,14 +14,16 @@ export async function trackingRow(db,a,id,withDelays=false,history=false) {
   return owner(a,await one(db,`SELECT ${columns}${withDelays?', '+delayColumns:''}${events}
     FROM ${joined} WHERE o.id=?`,id));
 }
-/** The caller's own orders, open ones first. An admin sees everyone's, with the delay check. */
+/** The caller's own orders: first those that need someone to act, then the other open ones, then the closed ones.
+ *  An admin sees everyone's on their side, with the delay check. */
 export async function orderList(db,a) {
   const admin=a.role==='admin';
-  const mine=admin?'':`WHERE n.${a.role}_id=?`;
-  const sort=t=>`ORDER BY ${t}.status IN ('DELIVERED','CANCELLED'),${t}.updated_ms DESC,${t}.id`;
+  const mine='WHERE n.account=?'+(admin?'':` AND n.${a.role}_id=?`);
+  const sort=t=>`ORDER BY ${t}.status IN ('DELIVERED','CANCELLED'),
+    ${t}.status='READY' AND ${t}.rider_id IS NULL AND ${t}.due_ms IS NULL DESC,${t}.updated_ms DESC,${t}.id`;
   const found=await rows(db,`SELECT ${columns}${admin?', '+delayColumns:''} FROM ${joined}
     WHERE o.id IN (SELECT n.id FROM orders n ${mine} ${sort('n')} LIMIT 30) ${sort('o')}`,
-    ...(admin?[]:[a.sub]));
+    +!!a.account,...(admin?[]:[a.sub]));
   return {orders:found.map(o=>({...snapshotFromRow(o),...(admin?{delay:classifyDelay(o)}:{})}))};
 }
 export async function snapshot(db,a,id) {
@@ -37,7 +40,10 @@ export function snapshotFromRow(o) {
     seconds=travelSeconds(distance)+(o.status==='READY'?120:0);
   }
   return {...orderJson(o),rider_location:rider,eta_seconds:seconds,
-    eta:seconds===null?null:new Date(o.now_ms+seconds*1000).toISOString()};
+    eta:seconds===null?null:new Date(o.now_ms+seconds*1000).toISOString(),
+    // Evaluation orders keep exactly the published fields.
+    ...(o.account?{restaurant:{id:o.restaurant_id,name:o.shop_name,location:shop},
+      search_ended:searchEnded(o),search_retries_left:SEARCH_RETRIES-o.search_retries}:{})};
 }
 
 // Each subscriber was independently authorized by snapshot(). Order ownership
@@ -79,7 +85,7 @@ export function trackingHub(db,metrics) {
     const {id}=initial;
     let entry=orders.get(id);
     if(!entry) {
-      entry={id,owner:{role:actor.role,sub:actor.sub},listeners:new Set(),version:0};
+      entry={id,owner:{role:actor.role,sub:actor.sub,account:actor.account},listeners:new Set(),version:0};
       orders.set(id,entry);
       index(entry,initial.rider_id);
       schedule(entry,initial);
@@ -135,7 +141,8 @@ export function stream(req,env,a,initial) {
     // Slow consumers get only the most recent pending snapshot.
     if(controller.desiredSize<=0) { pending=snap; return; }
     pending=null;
-    const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location]);
+    const next=JSON.stringify([snap.status,snap.updated_at,snap.paid,snap.rider_id,snap.rider_location,
+      snap.search_ended]);
     if(next===key) return;
     key=next;
     // No event name, so EventSource clients receive it through onmessage.

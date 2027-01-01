@@ -1,5 +1,5 @@
-import {check, coords, int, uid, xyz, one, sql, NOW} from './common.js';
-import {issue} from './auth.js';
+import {check, coords, int, uid, valid, xyz, one, sql, NOW} from './common.js';
+import {accountOnly,issue} from './auth.js';
 
 export async function provision(env,body) {
   const origin=coords(body.near);
@@ -40,8 +40,17 @@ export async function ping(db,id,body,onCapacity) {
     SELECT id,seen_ms FROM actors WHERE id=? AND role='rider'
   ) UPDATE actors SET lat=?,lng=?,x=?,y=?,z=?,seen_ms=max(${NOW},seen_ms+1)
     WHERE id=(SELECT id FROM prior)
-    RETURNING seen_ms,(SELECT seen_ms FROM prior)<=${NOW}-60000 AS reconnected`,id,p.lat,p.lng,...xyz(p));
+    RETURNING seen_ms,available,(SELECT seen_ms FROM prior)<=${NOW}-60000 AS reconnected`,id,p.lat,p.lng,...xyz(p));
   check(a,404,'NOT_FOUND','Unknown rider');
   if(a.reconnected) onCapacity?.();
-  return {id,online:true,...p,seen_ms:a.seen_ms};
+  return {id,online:!!a.available,...p,seen_ms:a.seen_ms};
+}
+/** The rider's own switch. Dispatch then withdraws an open offer and passes on an order that is not picked up
+ *  yet, as it does after 60 silent seconds. Food already picked up stays with the rider. */
+export async function setAvailable(db,a,body) {
+  accountOnly(a);
+  const {available}=body;
+  valid(typeof available==='boolean','available must be true or false');
+  await one(db,"UPDATE actors SET available=? WHERE id=? AND role='rider' RETURNING id",+available,a.sub);
+  return {id:a.sub,available};
 }

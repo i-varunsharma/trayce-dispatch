@@ -1,13 +1,18 @@
 import {HttpError,check,one,readBody,parseBody,response} from './common.js';
 import {allow,authenticate,verifyWebhook,riderOnly,limit,admitActor} from './auth.js';
-import {ping,provision} from './actors.js';
-import {addStaff,logIn,logOut,profile,signedIn,signUp} from './accounts.js';
+import {ping,provision,setAvailable} from './actors.js';
+import {addStaff,logIn,logOut,profile,signedIn,signUp,tokenActor} from './accounts.js';
+import {addMenuItem,menuOf,updateMenuItem} from './menu.js';
 import {createOrder,pay,payTest,changeStatus} from './orders.js';
-import {offersFor,accept,background} from './dispatch.js';
+import {offersFor,accept,background,searchAgain} from './dispatch.js';
 import {endStreams,orderList,snapshot,stream} from './tracking.js';
 import {ask,ops} from '../../ai/support.js';
 import {spec,docs} from './docs.js';
 
+function withCookies(result,cookies) {
+  for(const cookie of cookies) result.headers.append('set-cookie',cookie);
+  return result;
+}
 async function route(req,env,ctx) {
   const db=env.DB;
   const path=new URL(req.url).pathname.replace(/\/$/,'') || '/';
@@ -48,18 +53,20 @@ async function route(req,env,ctx) {
   }
   if(post && (path==='/api/auth/signup' || path==='/api/auth/login')) {
     const created=path.endsWith('signup');
-    const {actor,headers,ended}=await (created?signUp:logIn)(req,db,peer,await json());
+    const {actor,cookies,ended}=await (created?signUp:logIn)(req,env,peer,await json());
     if(ended) endStreams(ended);
-    return response(await profile(env,actor),created?201:200,headers);
+    return withCookies(response(await profile(env,actor),created?201:200),cookies);
   }
   // API clients send a bearer token. The website sends its login cookie.
-  const a=req.headers.has('authorization')?await authenticate(req,env.JWT_SECRET):await signedIn(req,db);
+  const a=req.headers.has('authorization')
+    ?await tokenActor(db,await authenticate(req,env.JWT_SECRET)):await signedIn(req,db);
   admitActor(peer,a.sub);
   if(get && path==='/api/auth/me') return response(await profile(env,a));
   if(post && path==='/api/auth/logout') {
-    const headers=await logOut(req,db,a);
+    const cookies=await logOut(req,db,a);
     if(a.session) endStreams(a.session);
-    return response({ok:true},200,headers);
+    if(a.role==='rider') env.onCapacity?.();
+    return withCookies(response({ok:true}),cookies);
   }
   if(post && path==='/api/accounts') return response(await addStaff(db,a,await json()),201);
   if(get && path==='/api/orders') return response(await orderList(db,a));
@@ -72,7 +79,7 @@ async function route(req,env,ctx) {
     return response(await ask(db,a,await json(),env));
   }
   if(get && path==='/api/admin/delays') return response(await ops(db,a));
-  const order=/^\/api\/orders\/([^/]+)(?:\/(status|track|pay))?$/.exec(path);
+  const order=/^\/api\/orders\/([^/]+)(?:\/(status|track|pay|search))?$/.exec(path);
   if(order) {
     const [,id,action]=order;
     if(post && action==='status') {
@@ -88,13 +95,27 @@ async function route(req,env,ctx) {
       env.hub?.refresh(id);
       return response(paid);
     }
+    if(post && action==='search') {
+      await searchAgain(db,a,id);
+      env.hub?.refresh(id);
+      env.onReady?.();
+      wake();
+      return response(await snapshot(db,a,id));
+    }
     if(get && action==='track') {
       allow(a,'customer','admin');
       return stream(req,env,a,await snapshot(db,a,id));
     }
     if(get && !action) return response(await snapshot(db,a,id));
   }
-  const rider=/^\/api\/riders\/([^/]+)\/(location|offers)(?:\/([^/]+)\/accept)?$/.exec(path);
+  const menu=/^\/api\/restaurants\/([^/]+)\/menu(?:\/([^/]+))?$/.exec(path);
+  if(menu) {
+    const [,id,item]=menu;
+    if(get && !item) return response(await menuOf(db,a,id));
+    if(post && !item) return response(await addMenuItem(db,a,id,await json()),201);
+    if(post) return response(await updateMenuItem(db,a,id,item,await json()));
+  }
+  const rider=/^\/api\/riders\/([^/]+)\/(location|availability|offers)(?:\/([^/]+)\/accept)?$/.exec(path);
   if(rider) {
     const [,id,action,offer]=rider;
     riderOnly(a,id);
@@ -104,8 +125,15 @@ async function route(req,env,ctx) {
       wake();
       return response(result);
     }
+    if(post && action==='availability' && !offer) {
+      const result=await setAvailable(db,a,await json());
+      // Either way dispatch has something to do now: pass work on, or use the free rider.
+      env.onCapacity?.();
+      wake();
+      return response(result);
+    }
     if(get && action==='offers' && !offer) {
-      const result=await offersFor(db,id);
+      const result=await offersFor(db,a);
       wake();
       return response(result);
     }

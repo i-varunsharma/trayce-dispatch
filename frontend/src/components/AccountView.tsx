@@ -1,8 +1,9 @@
-import { ArrowLeft, Check, LogOut, RefreshCw, ShoppingBag } from 'lucide-react';
-import { useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { ArrowLeft, Check, LogOut, RefreshCw } from 'lucide-react';
+import { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
+import { areaName } from '../account/areas';
 import type { Account, AccountOrder, AccountRole, RiderOffer } from '../account/client';
 import type { AccountState, AccountStore } from '../account/store';
-import { formatAgo, formatMoney, shortId } from '../domain/format';
+import { formatAgo, formatDistance, formatMoney, shortId } from '../domain/format';
 import { delayLabel, statusLabel } from '../domain/labels';
 import { isTerminal, OFFER_LIFETIME_MS, type OrderSnapshot, type OrderStatus } from '../domain/order';
 import { liveOrderDetail } from '../live/session';
@@ -11,8 +12,9 @@ import { useClock, useFocusOnMount } from '../state/hooks';
 import { AddStaff, EntryForms } from './AccountForms';
 import type { Connection } from './Header';
 import { liveConnection } from './LiveView';
+import { MenuEditor, PlaceOrder } from './Menu';
 import { OrderTracker } from './OrderTracker';
-import { Empty, Notice, Status } from './ui';
+import { Empty, Notice, Status, StepButton } from './ui';
 
 export const ACCOUNT_ROLE_NAMES: Record<AccountRole, string> = {
   customer: 'Customer',
@@ -27,27 +29,12 @@ export function accountConnection(state: AccountState | null): Connection {
   return state.reachable ? { text: 'Logged in', tone: 'good' } : { text: 'Reconnecting', tone: 'busy' };
 }
 
-/**
- * One click, one step. The next step's button appears in the same place, so the second
- * half of a double click must not press it.
- */
-function StepButton(props: { busy: boolean; onStep: () => void; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      className="btn btn-primary"
-      aria-disabled={props.busy}
-      onClick={(event) => {
-        if (!props.busy && event.detail < 2) props.onStep();
-      }}
-    >
-      {props.children}
-    </button>
-  );
-}
+type Step = OrderStatus | 'PAID' | 'SEARCH';
 
 /** What this role may do next with one order. The backend checks it again. */
-function nextStep(role: AccountRole, order: OrderSnapshot): { status: OrderStatus | 'PAID'; label: string } | null {
+function nextStep(role: AccountRole, order: OrderSnapshot): { status: Step; label: string } | null {
+  if ((role === 'restaurant' || role === 'admin') && order.search_ended && order.search_retries_left > 0)
+    return { status: 'SEARCH', label: `Search again (${order.search_retries_left} left)` };
   if (role === 'customer' && order.status === 'PLACED' && !order.paid) return { status: 'PAID', label: `Pay ${formatMoney(order.total)}` };
   if (role === 'restaurant' && order.status === 'PLACED' && order.paid) return { status: 'ACCEPTED', label: 'Accept order' };
   if (role === 'restaurant' && order.status === 'ACCEPTED') return { status: 'READY', label: 'Mark food ready' };
@@ -56,11 +43,42 @@ function nextStep(role: AccountRole, order: OrderSnapshot): { status: OrderStatu
   return null;
 }
 
+/** The backend's rule: a customer until the food is ready, the restaurant or an admin until pickup. */
+function canCancel(role: AccountRole, { status }: OrderSnapshot): boolean {
+  if (status === 'PLACED' || status === 'ACCEPTED') return role !== 'rider';
+  return status === 'READY' && (role === 'restaurant' || role === 'admin');
+}
+/** Cancelling cannot be undone, so it takes two separate clicks. */
+function CancelOrder(props: { id: string; busy: boolean; onCancel: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const order = <span className="sr-only"> {shortId(props.id)}</span>;
+  return (
+    <>
+      {/* One button asks and goes back, so it keeps the keyboard focus. */}
+      <button
+        type="button"
+        className={`btn ${asking ? '' : 'btn-quiet'}`}
+        onClick={(event) => {
+          if (event.detail < 2) setAsking(!asking);
+        }}
+      >
+        {asking ? 'Keep order' : 'Cancel'}
+        {order}
+      </button>
+      {asking && (
+        <StepButton className="btn-danger" busy={props.busy} onStep={props.onCancel}>
+          Cancel it{order}
+        </StepButton>
+      )}
+    </>
+  );
+}
+
 function Orders(props: {
   role: AccountRole;
   orders: AccountOrder[];
   busy: boolean;
-  onStep: (id: string, status: OrderStatus | 'PAID') => void;
+  onStep: (id: string, status: Step) => void;
   onTrack: (id: string) => void;
 }) {
   const { role, orders, busy } = props;
@@ -81,6 +99,8 @@ function Orders(props: {
                 <th scope="col">Status</th>
                 {role === 'admin' && <th scope="col">Delay check</th>}
                 <th scope="col">Items</th>
+                {role === 'rider' && <th scope="col">Pick up at</th>}
+                {role === 'rider' && <th scope="col">Deliver to</th>}
                 <th scope="col" className="right">Total</th>
                 <th scope="col" className="right">Updated</th>
                 <th scope="col">
@@ -89,44 +109,62 @@ function Orders(props: {
               </tr>
             </thead>
             <tbody>
-              {orders.map(({ order, delay }) => {
+              {orders.map(({ order, delay, shop }) => {
                 const step = nextStep(role, order);
                 return (
                   <tr key={order.id}>
                     <th scope="row" className="font-mono font-medium">{shortId(order.id)}</th>
                     <td>
-                      <Status label={statusLabel(order.status, order.paid, order.rider_id !== null)} />
+                      <Status label={statusLabel(order.status, order.paid, order.rider_id !== null, order.search_ended)} />
                     </td>
                     {role === 'admin' && (
                       <td data-label="Delay check">{delay && !isTerminal(order.status) ? <Status label={delayLabel(delay)} /> : '–'}</td>
                     )}
                     <td data-label="Items">{order.items.map((item) => `${item.quantity} × ${item.name}`).join(', ') || '–'}</td>
+                    {role === 'rider' && <td data-label="Pick up at">{shop.name}, {areaName(shop.location)}</td>}
+                    {role === 'rider' && (
+                      <td data-label="Deliver to">
+                        {areaName(order.delivery_location)}{' '}
+                        <span className="num text-ink-2">({order.delivery_location.lat.toFixed(4)}, {order.delivery_location.lng.toFixed(4)})</span>
+                      </td>
+                    )}
                     <td data-label="Total" className="num right">{formatMoney(order.total)}</td>
                     <td data-label="Updated" className="num right">{formatAgo(now - Date.parse(order.updated_at))}</td>
-                    <td className="right">
-                      {step && (
-                        <StepButton
-                          busy={busy}
-                          onStep={() => {
-                            props.onStep(order.id, step.status);
-                          }}
-                        >
-                          {step.label}
-                          <span className="sr-only"> {shortId(order.id)}</span>
-                        </StepButton>
-                      )}
-                      {tracks && (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            props.onTrack(order.id);
-                          }}
-                        >
-                          Track
-                          <span className="sr-only"> {shortId(order.id)}</span>
-                        </button>
-                      )}
+                    <td>
+                      <div className="actions flex flex-wrap gap-2">
+                        {step && (
+                          <StepButton
+                            busy={busy}
+                            onStep={() => {
+                              props.onStep(order.id, step.status);
+                            }}
+                          >
+                            {step.label}
+                            <span className="sr-only"> {shortId(order.id)}</span>
+                          </StepButton>
+                        )}
+                        {tracks && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              props.onTrack(order.id);
+                            }}
+                          >
+                            Track
+                            <span className="sr-only"> {shortId(order.id)}</span>
+                          </button>
+                        )}
+                        {canCancel(role, order) && (
+                          <CancelOrder
+                            id={order.id}
+                            busy={busy}
+                            onCancel={() => {
+                              props.onStep(order.id, 'CANCELLED');
+                            }}
+                          />
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -143,50 +181,16 @@ function Orders(props: {
   );
 }
 
-function PlaceOrder(props: { account: Account; busy: boolean; onPlace: (restaurantId: string) => void }) {
-  const { account, busy } = props;
-  const [chosen, setChosen] = useState('');
-  const shop = account.restaurants.find(({ id }) => id === chosen) ?? account.restaurants[0];
-  if (!account.testPayments) return <p className="text-sm text-ink-2">This server cannot take payments yet, so ordering is off.</p>;
-  if (!shop) return <p className="text-sm text-ink-2">No restaurant has joined yet. The first one appears here once the admin adds it.</p>;
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-      {account.restaurants.length > 1 && (
-        <label className="flex items-center gap-2 text-sm">
-          Restaurant
-          <select
-            className="field w-auto"
-            value={shop.id}
-            onChange={(event) => {
-              setChosen(event.target.value);
-            }}
-          >
-            {account.restaurants.map(({ id, name }) => (
-              <option key={id} value={id}>{name}</option>
-            ))}
-          </select>
-        </label>
-      )}
-      <StepButton
-        busy={busy}
-        onStep={() => {
-          props.onPlace(shop.id);
-        }}
-      >
-        <ShoppingBag size={14} aria-hidden="true" />
-        Order a veg thali for ₹180
-      </StepButton>
-      <p className="text-sm text-ink-2">From {shop.name}. This is a test payment, so no money moves.</p>
-    </div>
-  );
-}
-
 function RiderWork(props: {
   account: Account;
   offers: RiderOffer[];
-  sharing: boolean;
+  online: boolean;
+  /** Food is on the bike, so the position is still sent. */
+  carrying: boolean;
+  /** What the rider has just chosen, until the server confirms it. */
+  choice: boolean | null;
   busy: boolean;
-  onShare: (on: boolean) => void;
+  onSwitch: (online: boolean) => void;
   onAccept: (offer: RiderOffer) => void;
 }) {
   const now = useClock(500);
@@ -197,26 +201,32 @@ function RiderWork(props: {
         <input
           type="checkbox"
           className="size-4"
-          checked={props.sharing}
+          checked={props.choice ?? props.online}
           disabled={!props.account.location}
           onChange={(event) => {
-            props.onShare(event.target.checked);
+            props.onSwitch(event.target.checked);
           }}
         />
         Go online
       </label>
       <p className="max-w-prose text-sm text-ink-2">
-        {props.sharing
-          ? 'You are online while this page is open. New offers appear here and last 30 seconds.'
-          : 'Go online to get offers. Your position is the area on your account, not live GPS.'}
+        {props.choice !== null
+          ? 'Telling the server…'
+          : props.online
+            ? 'You are online while this page is open. New offers appear here and last 30 seconds. Going offline passes on any order you have not picked up yet.'
+            : props.carrying
+              ? 'You are offline, so you get no new offers. Your position is still shared until you deliver the food you have.'
+              : 'You are offline. Go online to get offers. Your position is the area on your account, not live GPS.'}
       </p>
       {open.map((offer) => {
         const left = Math.min(OFFER_LIFETIME_MS, offer.expiresMs - now);
         return (
           <div key={offer.id} className="flex max-w-xl flex-wrap items-center gap-3 rounded-md border border-warn/35 bg-warn/8 px-3 py-2 text-sm">
-            <span>
-              Offer for <span className="font-mono">{shortId(offer.orderId)}</span>
-            </span>
+            <p className="w-full">
+              Offer for <span className="font-mono">{shortId(offer.orderId)}</span>. Pick up at{' '}
+              <strong>{offer.shop.name}</strong>, {areaName(offer.shop.location)}, {formatDistance(offer.pickupMeters)} from you. Then
+              about {formatDistance(offer.deliveryMeters)} to the {areaName(offer.deliveryArea)} area.
+            </p>
             <progress className="offer-time min-w-24" aria-label="Time left to accept" max={OFFER_LIFETIME_MS} value={left} />
             <span className="num whitespace-nowrap">{Math.ceil(left / 1000)}s left</span>
             <StepButton
@@ -319,7 +329,12 @@ function Workspace({ store, state }: { store: AccountStore; state: Extract<Accou
         <>
           {account.role === 'customer' && (
             <div className="border-b border-line bg-panel px-4 py-4 wide:px-5">
-              <PlaceOrder account={account} busy={busy} onPlace={(id) => void store.place(id)} />
+              <PlaceOrder store={store} account={account} shopId={state.shopId} menu={state.menu} busy={busy} />
+            </div>
+          )}
+          {account.role === 'restaurant' && (
+            <div className="border-b border-line bg-panel px-4 py-4 wide:px-5">
+              <MenuEditor store={store} menu={state.menu} busy={busy} />
             </div>
           )}
           {account.role === 'admin' && (
@@ -332,11 +347,11 @@ function Workspace({ store, state }: { store: AccountStore; state: Extract<Accou
               <RiderWork
                 account={account}
                 offers={state.offers}
-                sharing={state.sharing}
+                online={state.online}
+                carrying={!!orders?.some(({ order }) => order.status === 'PICKED_UP')}
+                choice={pending === 'go-online' ? true : pending === 'go-offline' ? false : null}
                 busy={busy}
-                onShare={(on) => {
-                  store.share(on);
-                }}
+                onSwitch={(online) => void store.goOnline(online)}
                 onAccept={(offer) => void store.accept(offer)}
               />
             </div>
@@ -346,7 +361,9 @@ function Workspace({ store, state }: { store: AccountStore; state: Extract<Accou
               role={account.role}
               orders={orders}
               busy={busy}
-              onStep={(id, status) => void (status === 'PAID' ? store.pay(id) : store.setStatus(id, status))}
+              onStep={(id, step) =>
+                void (step === 'PAID' ? store.pay(id) : step === 'SEARCH' ? store.searchAgain(id) : store.setStatus(id, step))
+              }
               onTrack={(id) => {
                 store.follow(id);
                 setTracked(id);

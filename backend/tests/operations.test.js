@@ -43,7 +43,7 @@ for(const v of [3,4]) test('v'+v+' history survives upgrade and repeat startup',
   try {
     assert.equal(db.prepare('PRAGMA journal_mode').first().journal_mode,'wal');
     assert.equal(db.prepare('PRAGMA foreign_keys').first().foreign_keys,1);
-    assert.equal(db.prepare('SELECT count(*) n FROM migrations').first().n,6);
+    assert.equal(db.prepare('SELECT count(*) n FROM migrations').first().n,10);
     assert.equal(db.prepare('SELECT count(*) n FROM order_events WHERE occurred_ms=1').first().n,1);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all().results,[]);
   } finally { db.close(); }
@@ -81,4 +81,16 @@ test('unbuffered reverse proxy forwards live SSE through terminal closure',async
     assert.match((await reader.read()).value,/CANCELLED/);
     assert.ok((await reader.read()).done);
   } finally { proxy.close(); proxy.closeAllConnections(); }
+});
+
+test('CI checks the backend and the frontend, from clean installs',()=>{
+  const read=path=>readFileSync(new URL('../../'+path,import.meta.url),'utf8');
+  // "  test:" and "  frontend:" are the two jobs. Each runs on its own machine.
+  const jobs=Object.fromEntries(read('.github/workflows/ci.yml').split(/^ {2}(?=\w+:$)/m).slice(1).map(job=>[job.split(':')[0],job]));
+  assert.deepEqual(Object.keys(jobs),['test','frontend']);
+  for(const job of Object.values(jobs)) assert.match(job,/- run: npm ci --ignore-scripts\n/);
+  assert.match(jobs.test,/- run: npm test\n/);
+  assert.match(jobs.frontend,/working-directory: frontend\n[^]*- run: npm run check\n/);
+  const {check}=JSON.parse(read('frontend/package.json')).scripts;
+  for(const step of ['typecheck','lint','test','build']) assert.match(check,new RegExp(`npm (run )?${step}\\b`));
 });

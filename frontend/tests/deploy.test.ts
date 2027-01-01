@@ -10,8 +10,9 @@ const id = '3f0c9a52-1111-4222-8333-444455556666';
 const allowed = [
   '/backend/health', '/backend/api/support/ask', '/backend/api/accounts', '/backend/api/orders',
   ...['signup', 'login', 'logout', 'me'].map((name) => `/backend/api/auth/${name}`),
-  ...['track', 'status', 'pay'].map((name) => `/backend/api/orders/${id}/${name}`),
-  `/backend/api/riders/${id}/location`, `/backend/api/riders/${id}/offers`, `/backend/api/riders/${id}/offers/${id}/accept`,
+  ...['track', 'status', 'pay', 'search'].map((name) => `/backend/api/orders/${id}/${name}`),
+  `/backend/api/restaurants/${id}/menu`, `/backend/api/restaurants/${id}/menu/${id}`,
+  `/backend/api/riders/${id}/location`, `/backend/api/riders/${id}/availability`, `/backend/api/riders/${id}/offers`, `/backend/api/riders/${id}/offers/${id}/accept`,
 ];
 const refused = [
   '/backend', '/backend/', '/backend/docs', '/backend/openapi.json', '/backend/health/x',
@@ -19,6 +20,7 @@ const refused = [
   '/backend/api/auth', '/backend/api/auth/reset', `/backend/api/orders/${id}`, `/backend/api/riders/${id}`,
   '/backend/api/orders/../eval/actors/track', '/backend/api/orders/%2e%2e/track',
   '/backend/api/orders/..%2feval%2factors%3f/track', `/backend/api/orders/${id}/track/../status`,
+  `/backend/api/restaurants/${id}`, `/backend/api/restaurants/x/menu`, `/backend/api/restaurants/${id}/menu/${id}/x`,
 ];
 
 describe('backend proxy', () => {
@@ -28,7 +30,9 @@ describe('backend proxy', () => {
     expect([...origins][0]).toMatch(/^https:/);
     expect(vercel.rewrites.map(({ source }) => source)).toEqual([
       '/backend/health', '/backend/api/auth/:action(signup|login|logout|me)', '/backend/api/accounts', '/backend/api/orders',
-      '/backend/api/orders/:id([0-9a-f-]{36})/:action(track|status|pay)', '/backend/api/riders/:id([0-9a-f-]{36})/:action(location|offers)',
+      '/backend/api/orders/:id([0-9a-f-]{36})/:action(track|status|pay|search)',
+      '/backend/api/restaurants/:id([0-9a-f-]{36})/menu', '/backend/api/restaurants/:id([0-9a-f-]{36})/menu/:dish([0-9a-f-]{36})',
+      '/backend/api/riders/:id([0-9a-f-]{36})/:action(location|availability|offers)',
       '/backend/api/riders/:id([0-9a-f-]{36})/offers/:offer([0-9a-f-]{36})/accept', '/backend/api/support/ask',
     ]);
     // The path must not change on the way, apart from the /backend prefix.

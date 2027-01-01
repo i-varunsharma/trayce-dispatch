@@ -8,7 +8,7 @@ import {listenOptions} from './config.js';
 import {providerTimeout} from '../ai/gemini.js';
 import app from './api/index.js';
 
-const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
+const {JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,EVAL_ENABLED,TEST_PAYMENTS_ENABLED,RADIUS_M,SURGE_RADIUS_M}=process.env;
 if(!JWT_SECRET || JWT_SECRET.length<32 || !WEBHOOK_SECRET || JWT_SECRET===WEBHOOK_SECRET) throw Error('Run npm run setup or set JWT_SECRET and WEBHOOK_SECRET');
 const GEMINI_TIMEOUT_MS=providerTimeout(process.env);
 const binding=listenOptions(process.env);
@@ -27,7 +27,7 @@ const DB=apiDatabase(file,profiling,()=>{
   process.exitCode=1;
   stop();
 });
-const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,GEMINI_TIMEOUT_MS,EVAL_ENABLED,DB};
+const env={JWT_SECRET,WEBHOOK_SECRET,GEMINI_API_KEY,GEMINI_MODEL,GEMINI_TIMEOUT_MS,EVAL_ENABLED,TEST_PAYMENTS_ENABLED,DB};
 // Optional measurements go only to the parent of an isolated benchmark process.
 const metrics={subscriptions:0,trackingReads:0};
 env.hub=trackingHub(env.DB,metrics);
@@ -84,7 +84,10 @@ const server=http.createServer(async(req,res)=>{
       streams.add(res);
       res.once('close',()=>streams.delete(res));
     }
-    res.writeHead(result.status,Object.fromEntries(result.headers));
+    const headers=Object.fromEntries(result.headers),cookies=result.headers.getSetCookie();
+    // The only header that can appear more than once.
+    if(cookies.length) headers['set-cookie']=cookies;
+    res.writeHead(result.status,headers);
     if(!result.body) return res.end();
     if(!streaming) return res.end(new Uint8Array(await result.arrayBuffer()));
     const stream=Readable.fromWeb(result.body);

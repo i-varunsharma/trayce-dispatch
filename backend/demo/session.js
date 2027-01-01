@@ -4,13 +4,12 @@
 import {fork} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {client} from '../scripts/client.js';
 import {check} from '../api/common.js';
 import {readThresholds} from '../api/delays.js';
 import {ACTION_ROLE,RIDE,ROLES,WAIT,actor,along,nextStep} from './plan.js';
+import {createSample,removeSample} from './folder.js';
 import {openLedger} from './ledger.js';
 
 const SHOP={lat:28.4691,lng:77.0636};
@@ -22,11 +21,11 @@ const LIMITS={DELAY_PAYMENT_SECONDS:'30',DELAY_RESTAURANT_SECONDS:'30',DELAY_PRE
 const PING_MS={riding:1500,idle:5000};
 
 export async function startSession({pace=1,backend=new URL('./backend.js',import.meta.url),startMs=10000}={}) {
-  const dir=mkdtempSync(join(tmpdir(),'trayce-sample-'));
+  const file=createSample();
   const secret=()=>randomBytes(32).toString('hex');
-  // Nothing is inherited, so no key from the developer's own .env can reach a sample.
+  // Nothing else is inherited, so no key from the developer's own .env can reach a sample.
   const env={...LIMITS,JWT_SECRET:secret(),WEBHOOK_SECRET:secret(),EVAL_ENABLED:'true',
-    HOST:'127.0.0.1',PORT:'0',QUEUE_WORKERS:'1',DB_FILE:join(dir,'sample.sqlite')};
+    HOST:'127.0.0.1',PORT:'0',QUEUE_WORKERS:'1',DB_FILE:file,TMPDIR:tmpdir(),TEMP:tmpdir()};
   const child=fork(backend,[],{env,execArgv:[],stdio:['ignore','ignore','inherit','ipc']});
   const exited=new Promise(resolve=>child.once('exit',resolve));
   const failed=new Promise((_,reject)=>child.once('error',reject));
@@ -36,7 +35,7 @@ export async function startSession({pace=1,backend=new URL('./backend.js',import
     const force=setTimeout(()=>child.kill('SIGKILL'),6000);
     await Promise.race([exited,failed]).catch(()=>{});
     clearTimeout(force);
-    rmSync(dir,{recursive:true,force:true});
+    removeSample(file);
   }
   try {
     const [{port}]=await Promise.race([

@@ -21,11 +21,19 @@
       "destination": "https://trayce-dispatch-production.up.railway.app/api/orders"
     },
     {
-      "source": "/backend/api/orders/:id([0-9a-f-]{36})/:action(track|status|pay)",
+      "source": "/backend/api/orders/:id([0-9a-f-]{36})/:action(track|status|pay|search)",
       "destination": "https://trayce-dispatch-production.up.railway.app/api/orders/:id/:action"
     },
     {
-      "source": "/backend/api/riders/:id([0-9a-f-]{36})/:action(location|offers)",
+      "source": "/backend/api/restaurants/:id([0-9a-f-]{36})/menu",
+      "destination": "https://trayce-dispatch-production.up.railway.app/api/restaurants/:id/menu"
+    },
+    {
+      "source": "/backend/api/restaurants/:id([0-9a-f-]{36})/menu/:dish([0-9a-f-]{36})",
+      "destination": "https://trayce-dispatch-production.up.railway.app/api/restaurants/:id/menu/:dish"
+    },
+    {
+      "source": "/backend/api/riders/:id([0-9a-f-]{36})/:action(location|availability|offers)",
       "destination": "https://trayce-dispatch-production.up.railway.app/api/riders/:id/:action"
     },
     {

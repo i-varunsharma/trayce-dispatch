@@ -7,7 +7,7 @@ Real-time delivery intelligence for the [Trayce dispatch backend](../README.md).
 - **Browser simulation** runs an invented delivery fleet inside the browser. It needs no backend and no account. An amber "Simulated data" strip stays pinned under the header.
 - **Live order** follows one real order on a running Trayce backend, using that customer's own token. Its strip is green and reads "Real backend data" once an order has loaded.
 - **Try live demo** takes one sample order through a private backend on this computer. You can watch, or play the customer, restaurant, rider and operations. Its strip reads "Live backend · Sample order". Local only.
-- **Log in** is for real accounts. Customers sign up here, and each role sees its own orders. Its strip reads "Live backend · Account".
+- **Log in** is for real accounts. Customers sign up here and order from a menu, restaurants edit theirs, riders go online and accept trips, and each role sees its own orders. Its strip reads "Live backend · Account".
 
 ![Browser simulation with the fleet map, metrics, event feed and orders table](docs/screenshots/demo-desktop.jpg)
 
@@ -66,7 +66,7 @@ Open **Live order** and paste the two values. The script waits 20 seconds so you
 
 **Live demo.** Same sources as Live order, plus the restaurant, both riders, offers and the order's recorded events with their own times. The demo runner reads those from the sample's own backend, because the public API has no endpoint for them. People, payments and GPS are synthetic. Delay limits are shorter than normal, so a step can become late while you watch.
 
-**Account.** Same sources as Live order, plus a list of the orders that account may see. Riders also see their own offers. "Go online" sends the area on the rider's account, not live GPS.
+**Account.** Same sources as Live order, plus a list of the orders that account may see. Customers see the menu of the restaurant they chose, restaurants their own. Prices come from the backend, which refuses an order whose total is out of date. Riders also see their own offers, with the restaurant, both distances and the rough delivery area. "Go online" sends the area on the rider's account, not live GPS. Switching it off tells the backend at once, and the switch always shows what the backend thinks.
 
 Lines on the map are straight. They are not road routes, and the legend says so.
 
@@ -87,7 +87,7 @@ Live    fetch stream ─▶ SseParser ─▶ parseOrder ─▶ LiveSession ─�
 | `src/sim` | The simulated world. No React, no network, no real clock |
 | `src/live` | API client, response validation, event stream, reconnection, token checks |
 | `src/sample` | Live demo client and state. Holds the sample's key in memory only |
-| `src/account` | Sign-up, login and order requests. The login cookie is HttpOnly, so this code cannot read it |
+| `src/account` | Sign-up, login, menu and order requests. The login cookie is HttpOnly, so this code cannot read it |
 | `src/map` | MapLibre scene, updated directly instead of through React |
 | `src/state` | View models and hooks. Both modes produce the same `OrderDetail`, so one inspector serves both |
 | `src/components` | The interface |
@@ -148,13 +148,16 @@ The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.a
 | `/backend/health` | `/health` |
 | `/backend/api/auth/signup`, `login`, `logout`, `me` | The same under `/api/auth` |
 | `/backend/api/accounts`, `/backend/api/orders` | `/api/accounts`, `/api/orders` |
-| `/backend/api/orders/{id}/track`, `status`, `pay` | The same under `/api/orders/{id}`, only when the ID has the shape of a UUID |
-| `/backend/api/riders/{id}/location`, `offers`, `offers/{id}/accept` | The same under `/api/riders/{id}`, with the same check |
+| `/backend/api/orders/{id}/track`, `status`, `pay`, `search` | The same under `/api/orders/{id}`, only when the ID has the shape of a UUID |
+| `/backend/api/restaurants/{id}/menu`, `menu/{id}` | The same under `/api/restaurants/{id}`, with the same check |
+| `/backend/api/riders/{id}/location`, `availability`, `offers`, `offers/{id}/accept` | The same under `/api/riders/{id}`, with the same check |
 | `/backend/api/support/ask` | `/api/support/ask` |
 
 Every other `/backend` path answers 404. That includes evaluation actor creation, the payment webhook and the admin delay list. Every forwarded path except health, sign-up and login needs a login or a token. `npm run dev` and `npm run preview` build their proxy from the same list, and `tests/deploy.test.ts` fails if the list grows. The live demo has no rule in `vercel.json`, and the page offers it only on localhost.
 
 Responses under `/backend` belong to one customer, so `vercel.json` turns off Vercel's caching for them and marks them `private, no-store`. Vercel [limits proxied requests to 120 seconds](https://vercel.com/docs/limits) and does not say how that applies to streams. If it cuts one, the dashboard reconnects.
+
+**Previews use production.** A preview of a branch also talks to the production backend, which runs `main`. New account features therefore work on a preview only after the backend has them. Until then the login page says that this server does not have accounts yet, and the other views work.
 
 To point a fork at another backend, change the host in the `destination` lines. To publish the demo alone, set `VITE_API_BASE_URL` to blank.
 

@@ -57,7 +57,7 @@ test('restart recovers committed READY work, resumes SSE and retains one history
   try {
     assert.equal((await fetch(live.base+'/docs')).status,200);
     const spec=await (await fetch(live.base+'/openapi.json')).json();
-    assert.equal(Object.keys(spec.paths).length,18);
+    assert.equal(Object.keys(spec.paths).length,22);
     const offer=await until(async()=>(await live.offers(r))[0]);
     assert.equal(offer.order_id,o.id);
     await live.accept(r,offer);

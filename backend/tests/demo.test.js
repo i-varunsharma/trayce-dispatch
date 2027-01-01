@@ -1,9 +1,11 @@
 import test,{describe} from 'node:test';
 import assert from 'node:assert/strict';
 import {fork} from 'node:child_process';
-import {existsSync,readFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {once} from 'node:events';
 import {request} from 'node:http';
-import {dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {dirname,join} from 'node:path';
 import {createRunner} from '../demo/runner.js';
 import {actor,nextStep} from '../demo/plan.js';
 import {connect} from '../../database/db.js';
@@ -38,8 +40,12 @@ async function gateway(t,options={}) {
   };
   return {runner,base,send,start};
 }
-/** Snapshots from the backend's own stream, until it closes. */
-async function follow(response) {
+/**
+ * Snapshots from the backend's own stream, until it closes. `watching` runs once, after
+ * the first snapshot arrives. A test that holds the sample still until then sees every
+ * later step, however slow the computer is.
+ */
+async function follow(response,watching) {
   const decoder=new TextDecoder(),seen=[];
   let buffer='';
   for await(const chunk of response.body) {
@@ -47,6 +53,11 @@ async function follow(response) {
     const frames=buffer.split('\n\n');
     buffer=frames.pop();
     for(const f of frames) if(f.startsWith('data: ')) seen.push(JSON.parse(f.slice(6)));
+    if(watching && seen.length) {
+      const start=watching;
+      watching=null;
+      await start(seen[0]);
+    }
   }
   return seen;
 }
@@ -79,11 +90,12 @@ test('the plan never skips dispatch and keeps assignment apart from status',()=>
 describe('live demo runner',{concurrency:true},()=>{
   test('two samples run to delivery on the real backend and cannot reach each other',async t=>{
     const g=await gateway(t);
-    const [a,b]=[await g.start(),await g.start({role:'operations',assist:false})];
+    const [a,b]=[await g.start({role:'customer',assist:false}),await g.start({role:'operations',assist:false})];
     assert.notEqual(a.session.pid,b.session.pid);
     assert.notEqual(a.session.file,b.session.file);
-    const {order_id:id}=await placed(a);
-    const seen=await follow(await a.track(id));
+    const id=(await a.act('place')).data.order_id;
+    // Nothing is automatic yet. Automation takes over only once the stream is open.
+    const seen=await follow(await a.track(id),()=>a.steer(null));
     assert.deepEqual([...new Set(seen.map(s=>s.status))],JOURNEY);
     assert.ok(seen.every(s=>s.id===id && s.total===180));
     assert.ok(seen.some(s=>s.status==='READY' && s.rider_id===null),'waits for dispatch');
@@ -211,14 +223,17 @@ describe('live demo runner',{concurrency:true},()=>{
 
   test('a dropped stream reconnects to the current state of the same order',async t=>{
     const g=await gateway(t);
-    const c=await g.start();
+    // The visitor plays the rider, so the order waits at pickup until the new stream is open.
+    const c=await g.start({role:'rider'});
     const {order_id:id}=await placed(c);
     const drop=new AbortController();
     const reader=(await c.track(id,drop.signal)).body.getReader();
     await reader.read();
     drop.abort();
-    await until(async()=>(await c.view()).status==='PICKED_UP',15000);
-    const seen=await follow(await c.track(id));
+    const {offers:[offer]}=await until(async()=>{ const v=await c.view(); return v.offers.length && v; },15000);
+    await c.act('accept_offer',{offer_id:offer.id});
+    assert.equal((await c.act('pickup')).data.status,'PICKED_UP');
+    const seen=await follow(await c.track(id),()=>c.steer(null));
     assert.equal(seen[0].status,'PICKED_UP');
     assert.equal(seen.at(-1).status,'DELIVERED');
     assert.ok(seen.every(s=>s.id===id));
@@ -276,9 +291,11 @@ describe('live demo runner',{concurrency:true},()=>{
     await until(()=>!existsSync(dirname(c.session.file)));
   });
 
-  test('a killed runner takes its sample backends with it',async t=>{
+  test('a killed runner takes its sample backends and their data with it',async t=>{
+    const TMPDIR=mkdtempSync(join(tmpdir(),'trayce-'));
+    t.after(()=>rmSync(TMPDIR,{recursive:true,force:true}));
     const child=fork(new URL('../demo/start.js',import.meta.url),[],
-      {env:{DEMO_PORT:'0'},stdio:['ignore','pipe','inherit','ipc']});
+      {env:{DEMO_PORT:'0',TMPDIR},stdio:['ignore','pipe','inherit','ipc']});
     t.after(()=>child.kill('SIGKILL'));
     const line=await new Promise(resolve=>child.stdout.once('data',d=>resolve(String(d))));
     const base=/http:\/\/127\.0\.0\.1:\d+/.exec(line)[0]+'/live-demo';
@@ -288,10 +305,70 @@ describe('live demo runner',{concurrency:true},()=>{
     const {execFileSync}=await import('node:child_process');
     const [pid]=execFileSync('pgrep',['-P',String(child.pid)],{encoding:'utf8'}).trim().split('\n').map(Number);
     assert.ok(alive(pid));
+    assert.equal(readdirSync(TMPDIR).length,1);
     child.kill('SIGKILL');
     await until(()=>!alive(pid));
+    assert.deepEqual(readdirSync(TMPDIR),[]);
   });
 });
+
+/** A sample backend started by hand, as someone could by mistake. Resolves when it has ended. */
+async function byHand(DB_FILE,TMPDIR,cwd) {
+  const child=fork(new URL('../demo/backend.js',import.meta.url),[],{cwd,stdio:['ignore','ignore','pipe','ipc'],
+    env:{DB_FILE,TMPDIR,HOST:'127.0.0.1',PORT:'0',QUEUE_WORKERS:'0',JWT_SECRET:'j'.repeat(32),WEBHOOK_SECRET:'w'}});
+  let started=false,said='';
+  child.stderr.on('data',text=>{ said+=text; });
+  // A backend that did start is stopped the normal way, which is when it cleans up.
+  child.once('message',()=>{ started=true; child.kill('SIGTERM'); });
+  const [code]=await once(child,'exit');
+  return {started,code,said};
+}
+
+test('a sample backend refuses every folder that the runner did not make, and deletes nothing there',async t=>{
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'trayce-'))),TMPDIR=join(home,'tmp');
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const folder=(...parts)=>{
+    const dir=join(home,...parts);
+    mkdirSync(dir,{recursive:true});
+    for(const name of ['trayce.sqlite','sample.sqlite','family-photo.txt']) writeFileSync(join(dir,name),'');
+    return dir;
+  };
+  mkdirSync(TMPDIR);
+  const data=folder('data'),real=folder('tmp','trayce-sample-AbC123'),link=join(TMPDIR,'trayce-sample-LiNk12');
+  symlinkSync(data,link);
+  const targets=[join(data,'trayce.sqlite'),join(data,'sample.sqlite'),'data/trayce.sqlite','sample.sqlite',
+    // Right name, wrong place. Right place, wrong name. A link to somewhere else. The wrong database.
+    join(folder('trayce-sample-AbC123'),'sample.sqlite'),join(folder('tmp','other'),'sample.sqlite'),
+    join(folder('tmp','trayce-sample-AbC123','deeper'),'sample.sqlite'),
+    join(link,'sample.sqlite'),join(real,'trayce.sqlite'),join(real,'..','..','data','sample.sqlite')];
+  const files=()=>readdirSync(home,{recursive:true}).sort();
+  const before=files();
+  for(const r of await Promise.all(targets.map(file=>byHand(file,TMPDIR,home)))) {
+    assert.deepEqual([r.started,r.code],[false,1],r.said);
+    assert.match(r.said,/not a sample folder/);
+  }
+  assert.equal((await byHand(undefined,TMPDIR,home)).started,false);
+  assert.deepEqual(files(),before);
+});
+
+test('even in a real sample folder, only the sample database is deleted',async t=>{
+  const TMPDIR=realpathSync(mkdtempSync(join(tmpdir(),'trayce-')));
+  t.after(()=>rmSync(TMPDIR,{recursive:true,force:true}));
+  const file=await createSampleIn(TMPDIR),dir=dirname(file);
+  writeFileSync(join(dir,'family-photo.txt'),'');
+  const {started}=await byHand(file,TMPDIR);
+  assert.ok(started);
+  assert.deepEqual(readdirSync(dir),['family-photo.txt']);
+  rmSync(join(dir,'family-photo.txt'));
+  assert.ok((await byHand(file,TMPDIR)).started);
+  assert.ok(!existsSync(dir));
+});
+async function createSampleIn(dir) {
+  const before=process.env.TMPDIR;
+  process.env.TMPDIR=dir;
+  try { return (await import('../demo/folder.js')).createSample(); }
+  finally { if(before===undefined) delete process.env.TMPDIR; else process.env.TMPDIR=before; }
+}
 
 test('the normal server start does not include the demo runner',()=>{
   const {scripts}=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url),'utf8'));

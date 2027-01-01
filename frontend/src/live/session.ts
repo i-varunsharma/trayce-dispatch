@@ -206,6 +206,7 @@ export function liveOrderDetail(state: LiveState, now: number): OrderDetail | nu
           slots: null,
         }
       : null,
+    searchEnded: order.search_ended,
     etaSeconds: order.eta_seconds,
     timeline: state.events,
     timelineComplete: false,

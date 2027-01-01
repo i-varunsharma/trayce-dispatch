@@ -3,6 +3,7 @@
 import {connect} from '../../database/db.js';
 import {rows} from '../api/common.js';
 import {classifyDelay} from '../api/delays.js';
+import {searchEnded} from '../api/orders.js';
 import {snapshotFromRow,trackingRow} from '../api/tracking.js';
 
 export function openLedger(file,limits) {
@@ -21,8 +22,7 @@ export function openLedger(file,limits) {
       return {
         order:snapshotFromRow(row),delay:classifyDelay(row,limits),events,offers,
         offer:offers.find(o=>o.state==='PENDING' && o.expires_ms>row.now_ms)??null,
-        // The dispatcher drops the due time when it stops looking for a rider.
-        search_ended:row.status==='READY' && !row.rider_id && row.due_ms===null
+        search_ended:searchEnded(row)
       };
     },
     seen:id=>db.prepare('SELECT lat,lng,seen_ms FROM actors WHERE id=?',[id]).first(),

@@ -131,7 +131,7 @@ for(const version of [1,2]) test('migrate isolated v'+version+' copy twice witho
   const db=connect(copy,true);
   try {
     assert.deepEqual(db.prepare('SELECT name FROM migrations ORDER BY name').all().results.map(r=>r.name),
-      ['0001_tables.sql','0002_payment_reconciliation.sql','0003_order_events.sql','0004_dispatch_indexes.sql','0005_operational_indexes.sql','0006_accounts.sql']);
+      ['0001_tables.sql','0002_payment_reconciliation.sql','0003_order_events.sql','0004_dispatch_indexes.sql','0005_operational_indexes.sql','0006_accounts.sql','0007_account_side.sql','0008_menus.sql','0009_search_retries.sql','0010_rider_available.sql']);
     assert.equal(db.prepare('SELECT count(*) AS n FROM order_events').first().n,0);
     const support=order_id=>ask(db,{sub:'a',role:'customer'},{order_id,question:'why is it late?'});
     const legacy=await support('old');

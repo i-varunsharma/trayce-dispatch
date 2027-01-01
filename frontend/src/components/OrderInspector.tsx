@@ -224,7 +224,11 @@ function Overview(props: { order: OrderDetail; following: boolean; onFollow: ((r
           </>
         ) : (
           <p className="text-sm text-ink-2">
-            {order.status === 'READY' ? 'Looking for the nearest rider with a free slot.' : 'No rider assigned.'}
+            {order.searchEnded
+              ? 'No rider was free, so the search has ended. The restaurant can search again or cancel the order.'
+              : order.status === 'READY'
+                ? 'Looking for the nearest rider with a free slot.'
+                : 'No rider assigned.'}
           </p>
         )}
       </Section>
@@ -370,7 +374,7 @@ export function OrderInspector(props: {
             {shortId(order.id)}
           </h2>
           <p className="text-sm text-ink-2">
-            <Status label={statusLabel(order.status, order.paid, order.rider !== null)} />
+            <Status label={statusLabel(order.status, order.paid, order.rider !== null, order.searchEnded)} />
           </p>
         </div>
         <CopyId id={order.id} />

@@ -1,12 +1,7 @@
-import {check, coords, field, int, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
-import {allow} from './auth.js';
+import {check, coords, field, int, money, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
+import {accountOnly,allow,sameSide} from './auth.js';
+import {priceFromMenu} from './menu.js';
 
-export function money(value) {
-  valid(Number.isFinite(value),'Use a numeric amount');
-  const minor=int(Math.round(value*100),1,1000000000,'amount');
-  valid(minor/100===value,'Use at most two decimal places');
-  return minor;
-}
 function canonical(x,depth=0) {
   valid(depth<=64,'Order data nested too deeply');
   valid(typeof x!=='number' || Number.isFinite(x),'Invalid number');
@@ -20,16 +15,16 @@ export function orderJson(o) {
     delivery_location:{lat:o.lat,lng:o.lng},items:JSON.parse(o.items),
     created_at:new Date(o.created_ms).toISOString(),updated_at:new Date(o.updated_ms).toISOString()};
 }
+export const SEARCH_RETRIES=3;
+/** The food is ready, but dispatch stopped looking for a rider. Nothing more happens by itself. */
+export const searchEnded=o=>o.status==='READY' && !o.rider_id && o.due_ms===null;
 export function owner(a,o) {
-  check(o,404,'NOT_FOUND','Unknown order');
+  check(o && sameSide(a,o),404,'NOT_FOUND','Unknown order');
   check(a.role==='admin' || o[a.role+'_id']===a.sub,403,'FORBIDDEN','This order belongs to another actor');
   return o;
 }
-export async function createOrder(db,a,body,key) {
-  allow(a,'customer');
-  str(key,'Idempotency-Key');
-  valid(!('customer_id' in body) || body.customer_id===a.sub,'Customer must match token');
-  const restaurant=str(body.restaurant_id,'restaurant_id');
+/** Evaluation orders state their own price, as the published API says. */
+function statedPrice(body) {
   const items=body.items===undefined?[]:body.items;
   valid(Array.isArray(items) && items.length<=100 && (!('items' in body) || items.length>0),'Provide 1 to 100 items');
   let sum=0, allPriced=items.length>0;
@@ -46,6 +41,27 @@ export async function createOrder(db,a,body,key) {
   const total=amount===undefined?int(sum,1,1000000000,'total'):money(amount);
   // Fees and tax can raise the total. The payment must still match it exactly.
   valid(sum<=total,'Total is below the item sum');
+  return {items,total};
+}
+async function fingerprintOf(body) {
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical(body))));
+  return Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+}
+const sameOrder=(o,fingerprint)=>check(o.fingerprint===fingerprint,409,'KEY_CONFLICT','This key has different order data');
+export async function createOrder(db,a,body,key) {
+  allow(a,'customer');
+  str(key,'Idempotency-Key');
+  valid(!('customer_id' in body) || body.customer_id===a.sub,'Customer must match token');
+  const restaurant=str(body.restaurant_id,'restaurant_id');
+  if(a.account) {
+    // The menu may have changed since the first attempt, so a retry looks for its order before the prices.
+    const earlier=await one(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key);
+    if(earlier) {
+      sameOrder(earlier,await fingerprintOf(body));
+      return {order:orderJson(earlier),created:false};
+    }
+  }
+  const {items,total}=a.account?await priceFromMenu(db,restaurant,body):statedPrice(body);
   let p=null;
   for(const key of ['delivery_location','delivery_address','dropoff','customer_location','delivery']) {
     if(!Object.hasOwn(body,key)) continue;
@@ -58,25 +74,26 @@ export async function createOrder(db,a,body,key) {
     valid(!p || (p.lat===point.lat && p.lng===point.lng),'Conflicting destinations');
     p=point;
   }
-  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical(body))));
-  const fingerprint=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+  const fingerprint=await fingerprintOf(body);
   const id=uid();
   // The unique constraint decides which request wins, even across servers.
   const [,lookup]=await db.batch([
-    sql(db,`INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,status,created_ms,updated_ms)
-      SELECT ?,c.id,r.id,?,?,?,?,coalesce(?,c.lat),coalesce(?,c.lng),'PLACED',${NOW},${NOW}
-      FROM actors c JOIN actors r ON r.id=? AND r.role='restaurant'
+    sql(db,`INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,status,created_ms,updated_ms,account)
+      SELECT ?,c.id,r.id,?,?,?,?,coalesce(?,c.lat),coalesce(?,c.lng),'PLACED',${NOW},${NOW},c.account
+      FROM actors c JOIN actors r ON r.id=? AND r.role='restaurant' AND r.account=c.account
       WHERE c.id=? AND c.role='customer' ON CONFLICT(customer_id,idem) DO NOTHING`,
       id,key,fingerprint,total,JSON.stringify(items),p?.lat??null,p?.lng??null,restaurant,a.sub),
     sql(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key)
   ]);
   const o=lookup.results[0];
   check(o,404,'NOT_FOUND','Unknown restaurant or customer');
-  check(o.fingerprint===fingerprint,409,'KEY_CONFLICT','This key has different order data');
+  sameOrder(o,fingerprint);
   return {order:orderJson(o),created:o.id===id};
 }
 
-export async function pay(db,b) {
+/** A signed receipt can arrive after the order was cancelled. That money is real, so it is
+ *  recorded for reconciliation. A test checkout passes late=false and never pays such an order. */
+export async function pay(db,b,late=true) {
   const event=str(b.id,'payment id');
   valid(b.type==='payment.succeeded','Unsupported payment event');
   const order=str(b.data?.order_id,'order_id');
@@ -86,9 +103,10 @@ export async function pay(db,b) {
   // Narrow the conflict check to replay. OR IGNORE can also suppress a history constraint.
   const paid=await one(db,`UPDATE orders SET payment_id=?,updated_ms=${NOW},
       late_payment_ms=CASE WHEN status='CANCELLED' THEN ${NOW} END
-    WHERE id=? AND total=? AND status IN ('PLACED','CANCELLED') AND payment_id IS NULL
+    WHERE id=? AND total=? AND payment_id IS NULL
+      AND (status='PLACED' OR (status='CANCELLED' AND ?=1))
       AND NOT EXISTS (SELECT 1 FROM orders WHERE payment_id=?) RETURNING *`,
-    event,order,amount,event);
+    event,order,amount,+late,event);
   if (!paid) {
     const current=await one(db,'SELECT total FROM orders WHERE id=?',order);
     check(current,404,'NOT_FOUND','Unknown order');
@@ -97,15 +115,17 @@ export async function pay(db,b) {
   }
   return {received:true,...orderJson(paid)};
 }
-/** Checkout for the website while there is no real payment provider. No money moves. */
+/** Checkout for the website while there is no real payment provider. No money moves.
+ *  Its own setting, because EVAL_ENABLED also opens the public actor factory. */
 export async function payTest(env,a,id) {
   const db=env.DB;
   allow(a,'customer');
-  check(env.EVAL_ENABLED==='true',403,'TEST_PAYMENTS_OFF','Test payments are off on this server');
+  accountOnly(a);
+  check(env.TEST_PAYMENTS_ENABLED==='true',403,'TEST_PAYMENTS_OFF','Test payments are off on this server');
   const order=owner(a,await one(db,'SELECT * FROM orders WHERE id=?',id));
   // A repeated click finds the order already paid.
   if(order.payment_id) return orderJson(order);
-  return pay(db,{id:'test-'+id,type:'payment.succeeded',data:{order_id:id,amount:order.total/100}});
+  return pay(db,{id:'test-'+id,type:'payment.succeeded',data:{order_id:id,amount:order.total/100}},false);
 }
 const transitions={
   ACCEPTED:['PLACED','restaurant'], READY:['ACCEPTED','restaurant'],

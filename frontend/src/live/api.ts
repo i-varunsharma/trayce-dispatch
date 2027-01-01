@@ -115,6 +115,9 @@ export function parseOrder(value: unknown): OrderSnapshot {
     updated_at: isoDate(source, 'updated_at'),
     rider_location: location(source['rider_location']),
     eta_seconds: nullable(source, 'eta_seconds', number),
+    // Evaluation orders do not have these two.
+    search_ended: nullable(source, 'search_ended', boolean) ?? false,
+    search_retries_left: nullable(source, 'search_retries_left', number) ?? 0,
   };
 }
 

@@ -6,7 +6,7 @@ import {NOW} from '../api/common.js';
 // Isolate recovery discovery from HTTP and disk. Nothing is due or assigned.
 const db=connect(':memory:',true);
 try {
-  db.prepare(`INSERT INTO actors VALUES
+  db.prepare(`INSERT INTO actors(id,role,capacity,lat,lng,x,y,z,seen_ms) VALUES
     ('a','customer',0,0,0,1,0,0,0),('s','restaurant',0,0,0,1,0,0,0)`).all();
   db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
     INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,

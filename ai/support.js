@@ -1,5 +1,5 @@
 import {answer} from './answers.js';
-import {owner} from '../backend/api/orders.js';
+import {owner,searchEnded} from '../backend/api/orders.js';
 import {trackingRow,snapshotFromRow} from '../backend/api/tracking.js';
 import {classifyDelay,delayColumns} from '../backend/api/delays.js';
 import {selectTool} from './gemini.js';
@@ -39,7 +39,7 @@ export async function ask(db,a,b,env={}) {
   try {
     const started=performance.now();
     // Check ownership before any network call. Release the read snapshot while waiting.
-    if(env.GEMINI_API_KEY) owner(a,await one(db,'SELECT customer_id FROM orders WHERE id=?',id));
+    if(env.GEMINI_API_KEY) owner(a,await one(db,'SELECT customer_id,account FROM orders WHERE id=?',id));
     const selected=await selectTool(env,question,started);
     const intent=selected?intents[selected]:classify(question);
     const requested=selected??({history:'get_order_history',location:'get_tracking',delay:'get_delay_evidence'}[intent]??'get_order');
@@ -60,11 +60,9 @@ export async function ask(db,a,b,env={}) {
     const tracking=requested==='get_tracking'?evidence:trackingFields(order);
     const assessment=requested==='get_delay_evidence'?evidence:classifyDelay(order);
     const history=requested==='get_order_history'?evidence:null;
-    // Only a search the dispatcher ended has a null due time in this state.
-    const gaveUp=order.status==='READY' && !order.rider_id && order.due_ms===null;
     return {order_id:id,intent,status:order.status,...assessment,...tracking,
       tool_calls:calls,selected_tool:requested,source:selected?'gemini':'local',
-      answer:answer(question,order.status,assessment,tracking,intent,history,gaveUp)};
+      answer:answer(question,order.status,assessment,tracking,intent,history,searchEnded(order))};
   } catch(err) {
     if(err instanceof HttpError) throw err;
     throw new HttpError(503,'SUPPORT_UNAVAILABLE','Order evidence is unavailable');
@@ -75,7 +73,7 @@ export async function ops(db,a) {
   const orders=await rows(db,`SELECT o.id,o.status,o.payment_id,o.rider_id,o.updated_ms,r.seen_ms,
     o.created_ms,o.ready_ms,o.pickup_estimate_seconds,${delayColumns},
     ${NOW} AS now_ms FROM orders o INDEXED BY open_by_update LEFT JOIN actors r ON r.id=o.rider_id
-    WHERE o.status IN ('PLACED','ACCEPTED','READY','PICKED_UP') ORDER BY o.updated_ms,o.id LIMIT 200`);
+    WHERE o.status IN ('PLACED','ACCEPTED','READY','PICKED_UP') AND o.account=? ORDER BY o.updated_ms,o.id LIMIT 200`,+!!a.account);
   return {orders:orders.map(o=>({id:o.id,status:o.status,age_seconds:Math.floor((o.now_ms-o.updated_ms)/1000),
     ...classifyDelay(o)}))};
 }

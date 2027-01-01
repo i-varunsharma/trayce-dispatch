@@ -90,6 +90,7 @@ export function simOrderDetail(world: WorldState, id: string): OrderDetail | nul
           slots: location ? { used: slotsInUse(rider), capacity: rider.capacity } : null,
         }
       : null,
+    searchEnded: false,
     etaSeconds: etaSeconds(world, order),
     timeline: order.events,
     timelineComplete: true,

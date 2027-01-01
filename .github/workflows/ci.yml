@@ -1,4 +1,4 @@
-name: Backend verification
+name: Verification
 on: [push, pull_request]
 permissions:
   contents: read
@@ -17,3 +17,20 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm run benchmark -- 30 5 2 burst
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      # Typecheck, lint, tests and the production build.
+      - run: npm run check

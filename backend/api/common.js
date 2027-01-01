@@ -15,6 +15,13 @@ export function int(value,min,max,key) {
   valid(Number.isSafeInteger(value) && value>=min && value<=max, 'Invalid '+key);
   return value;
 }
+/** Rupees from a request, as whole paise. */
+export function money(value) {
+  valid(Number.isFinite(value),'Use a numeric amount');
+  const minor=int(Math.round(value*100),1,1000000000,'amount');
+  valid(minor/100===value,'Use at most two decimal places');
+  return minor;
+}
 export function str(value,key,n=128) {
   valid(typeof value==='string' && value.trim().length>0 && value.length<=n, 'Invalid '+key);
   return value;
@@ -44,8 +51,8 @@ export function meters(a,b) {
 }
 // Same distance adjustment and speed for the live ETA and the pickup baseline.
 export const travelSeconds=distance=>Math.ceil(distance*1.25/5.56);
-export function response(body,status=200,headers={}) {
-  return Response.json(body,{status,headers:{'cache-control':'no-store',...headers}});
+export function response(body,status=200) {
+  return Response.json(body,{status,headers:{'cache-control':'no-store'}});
 }
 export const uid=()=>crypto.randomUUID();
 // Use the database clock for checks that can wait behind a competing transaction.

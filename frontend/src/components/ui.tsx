@@ -58,6 +58,25 @@ export function Segmented<T extends string | number>(props: {
   );
 }
 
+/**
+ * One click, one step. The next step's button appears in the same place, so the second
+ * half of a double click must not press it.
+ */
+export function StepButton(props: { busy: boolean; onStep: () => void; children: ReactNode; className?: string }) {
+  return (
+    <button
+      type="button"
+      className={`btn ${props.className ?? 'btn-primary'}`}
+      aria-disabled={props.busy}
+      onClick={(event) => {
+        if (!props.busy && event.detail < 2) props.onStep();
+      }}
+    >
+      {props.children}
+    </button>
+  );
+}
+
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="flex flex-col items-center gap-1 px-6 py-10 text-center">

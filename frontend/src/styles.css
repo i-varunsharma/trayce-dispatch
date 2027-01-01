@@ -111,6 +111,10 @@
     background: #58dfb7;
     border-color: #58dfb7;
   }
+  .btn-danger {
+    border-color: color-mix(in srgb, var(--color-bad) 55%, transparent);
+    color: var(--color-bad);
+  }
   .btn-icon {
     width: 2rem;
     padding: 0;
@@ -259,6 +263,9 @@
   }
   .orders .right {
     text-align: right;
+  }
+  .orders .actions {
+    justify-content: flex-end;
   }
 }
 .orders tbody tr {

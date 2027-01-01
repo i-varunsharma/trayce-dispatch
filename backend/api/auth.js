@@ -49,6 +49,12 @@ export async function authenticate(req,secret) {
 export function allow(actor,...roles) {
   check(roles.includes(actor.role),403,'FORBIDDEN','This role cannot perform this action');
 }
+/** People with a login and evaluation actors are two separate sides. Nothing crosses. */
+export const sameSide=(a,b)=>!!a.account===!!b.account;
+/** For actions that only the website has. */
+export function accountOnly(actor) {
+  check(actor.account,403,'FORBIDDEN','Log in with an account to do this');
+}
 export function riderOnly(a,id) {
   allow(a,'rider');
   check(a.sub===id,403,'FORBIDDEN','This rider is not yours');

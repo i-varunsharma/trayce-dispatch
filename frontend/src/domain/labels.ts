@@ -8,8 +8,8 @@ export interface StatusLabel {
   tone: Tone;
 }
 
-/** Splits READY in two, because "waiting for a rider" is what an operator acts on. */
-export function statusLabel(status: OrderStatus, paid: boolean, hasRider: boolean): StatusLabel {
+/** Splits READY in three, because an order without a rider is what an operator acts on. */
+export function statusLabel(status: OrderStatus, paid: boolean, hasRider: boolean, searchEnded = false): StatusLabel {
   switch (status) {
     case 'PLACED':
       return paid
@@ -18,6 +18,7 @@ export function statusLabel(status: OrderStatus, paid: boolean, hasRider: boolea
     case 'ACCEPTED':
       return { text: 'Preparing', tone: 'info' };
     case 'READY':
+      if (searchEnded) return { text: 'No rider found', tone: 'bad' };
       return hasRider
         ? { text: 'Rider assigned', tone: 'active' }
         : { text: 'Needs rider', tone: 'waiting' };
