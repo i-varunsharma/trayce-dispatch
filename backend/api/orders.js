@@ -1,6 +1,6 @@
 import {check, coords, field, int, money, str, sql, one, valid, uid, NOW, meters, travelSeconds} from './common.js';
 import {accountOnly,allow,sameSide} from './auth.js';
-import {priceFromMenu} from './menu.js';
+import {onSale,priceOrder,restaurantExists,stillOnSale} from './menu.js';
 
 function canonical(x,depth=0) {
   valid(depth<=64,'Order data nested too deeply');
@@ -9,10 +9,15 @@ function canonical(x,depth=0) {
   if (x && typeof x==='object') return Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k],depth+1)]));
   return x;
 }
-export function orderJson(o) {
+/** A rider with a login knows the exact destination only while the order is theirs to deliver.
+ *  Evaluation riders keep the published fields. */
+const destinationHidden=(a,o)=>a?.role==='rider' && a.account &&
+  !(o.rider_id===a.sub && ['READY','PICKED_UP'].includes(o.status));
+/** `a` is who will read it. Pass it wherever that can be a rider. */
+export function orderJson(o,a) {
   return {id:o.id,status:o.status,total:o.total/100,paid:!!o.payment_id,
     customer_id:o.customer_id,restaurant_id:o.restaurant_id,rider_id:o.rider_id,
-    delivery_location:{lat:o.lat,lng:o.lng},items:JSON.parse(o.items),
+    delivery_location:destinationHidden(a,o)?null:{lat:o.lat,lng:o.lng},items:JSON.parse(o.items),
     created_at:new Date(o.created_ms).toISOString(),updated_at:new Date(o.updated_ms).toISOString()};
 }
 export const SEARCH_RETRIES=3;
@@ -41,7 +46,7 @@ function statedPrice(body) {
   const total=amount===undefined?int(sum,1,1000000000,'total'):money(amount);
   // Fees and tax can raise the total. The payment must still match it exactly.
   valid(sum<=total,'Total is below the item sum');
-  return {items,total};
+  return {items,total,sold:[]};
 }
 async function fingerprintOf(body) {
   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical(body))));
@@ -53,15 +58,20 @@ export async function createOrder(db,a,body,key) {
   str(key,'Idempotency-Key');
   valid(!('customer_id' in body) || body.customer_id===a.sub,'Customer must match token');
   const restaurant=str(body.restaurant_id,'restaurant_id');
+  let price;
   if(a.account) {
     // The menu may have changed since the first attempt, so a retry looks for its order before the prices.
+    // It reads the menu even earlier. If that one has changed already, the first attempt is over and can be found.
+    const menu=(await onSale(db,restaurant).all()).results;
     const earlier=await one(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key);
     if(earlier) {
       sameOrder(earlier,await fingerprintOf(body));
       return {order:orderJson(earlier),created:false};
     }
-  }
-  const {items,total}=a.account?await priceFromMenu(db,restaurant,body):statedPrice(body);
+    await restaurantExists(db,restaurant);
+    price=priceOrder(menu,body);
+  } else price=statedPrice(body);
+  const {items,total,sold}=price;
   let p=null;
   for(const key of ['delivery_location','delivery_address','dropoff','customer_location','delivery']) {
     if(!Object.hasOwn(body,key)) continue;
@@ -77,15 +87,21 @@ export async function createOrder(db,a,body,key) {
   const fingerprint=await fingerprintOf(body);
   const id=uid();
   // The unique constraint decides which request wins, even across servers.
-  const [,lookup]=await db.batch([
+  const [,lookup,menu]=await db.batch([
     sql(db,`INSERT INTO orders(id,customer_id,restaurant_id,idem,fingerprint,total,items,lat,lng,status,created_ms,updated_ms,account)
       SELECT ?,c.id,r.id,?,?,?,?,coalesce(?,c.lat),coalesce(?,c.lng),'PLACED',${NOW},${NOW},c.account
       FROM actors c JOIN actors r ON r.id=? AND r.role='restaurant' AND r.account=c.account
-      WHERE c.id=? AND c.role='customer' ON CONFLICT(customer_id,idem) DO NOTHING`,
-      id,key,fingerprint,total,JSON.stringify(items),p?.lat??null,p?.lng??null,restaurant,a.sub),
-    sql(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key)
+      WHERE c.id=? AND c.role='customer' AND ${stillOnSale} ON CONFLICT(customer_id,idem) DO NOTHING`,
+      id,key,fingerprint,total,JSON.stringify(items),p?.lat??null,p?.lng??null,restaurant,a.sub,JSON.stringify(sold)),
+    sql(db,'SELECT * FROM orders WHERE customer_id=? AND idem=?',a.sub,key),
+    ...(a.account?[onSale(db,restaurant)]:[])
   ]);
   const o=lookup.results[0];
+  if(!o && a.account) {
+    // The menu changed after it was read. Its state in the same transaction says how.
+    priceOrder(menu.results,body);
+    check(false,409,'PRICE_CHANGED','A price on this menu has changed');
+  }
   check(o,404,'NOT_FOUND','Unknown restaurant or customer');
   sameOrder(o,fingerprint);
   return {order:orderJson(o),created:o.id===id};
@@ -161,5 +177,5 @@ export async function changeStatus(db,a,id,b) {
     AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='CANCELLED')`,id,id));
   const [out]=await db.batch(changes);
   check(out.results.length,409,'STATE_CONFLICT','Order changed or has no assigned rider');
-  return orderJson(out.results[0]);
+  return orderJson(out.results[0],a);
 }

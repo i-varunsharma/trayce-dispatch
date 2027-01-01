@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {NOW,sql} from '../api/common.js';
 import {drain} from '../api/dispatch.js';
+import {classifyDelay} from '../api/delays.js';
 import {AREA,browser,person,team} from './helpers.js';
 
 const code=r=>[r.status,r.body.error?.code];
@@ -135,4 +136,127 @@ test('each role cancels only as far as the published rules allow, also after the
     assert.deepEqual(code(await again(who,id)),[409,'NOT_WAITING']);
   }
   assert.equal(c.db.prepare('SELECT count(*) n FROM orders WHERE due_ms IS NOT NULL').first().n,0);
+});
+
+// ---- How long the current search has run, which is not how long the food has been ready. ----
+
+/** Support, the admin's delay list and the admin's order list must always say the same. */
+async function timing(t) {
+  const all=await waiting(t),{c,admin,asha}=all;
+  const set=(id,changes)=>{ for(const [column,seconds] of Object.entries(changes))
+    sql(c.db,`UPDATE orders SET ${column}=${NOW}-? WHERE id=?`,seconds*1000,id).all(); };
+  const event=(id,type,seconds)=>sql(c.db,`UPDATE order_events SET occurred_ms=${NOW}-? WHERE order_id=? AND event_type=?`,
+    seconds*1000,id,type).all();
+  /** The food became ready this long ago. */
+  const ready=(id,seconds)=>{ set(id,{ready_ms:seconds}); event(id,'FOOD_READY',seconds); };
+  const near=(value,seconds)=>assert.ok(value>=seconds && value<seconds+5,`${value} is not about ${seconds}`);
+  async function check(id,{food,search,category}) {
+    const support=(await asha.json('POST','support/ask',{order_id:id,question:'Why is my order late?'})).body;
+    const listed=(await admin.json('GET','admin/delays')).body.orders.find(o=>o.id===id);
+    const shown=(await admin.json('GET','orders')).body.orders.find(o=>o.id===id).delay;
+    for(const found of [support,listed,shown]) {
+      near(found.food_ready_seconds,food);
+      near(found.assignment_wait_seconds,search);
+      near(found.stage_age_seconds,search);
+      assert.deepEqual([found.delay_category,found.is_delayed,found.threshold_seconds],[category,category!=='ON_TRACK',180]);
+    }
+    return support.answer;
+  }
+  return {...all,set,event,ready,check};
+}
+
+test('a repeated search starts its own clock, while the food keeps its age',async t=>{
+  const {shop,admin,order,see,dispatch,again,set,ready,check}=await timing(t);
+  const id=await order('ACCEPTED','READY');
+  ready(id,305);
+  await dispatch();
+  assert.deepEqual(await see(shop,id),[true,3]);
+  await check(id,{food:305,search:305,category:'DISPATCH_DELAY'});
+  for(const [i,who] of [shop,admin,shop].entries()) {
+    assert.equal((await again(who,id)).status,200);
+    assert.deepEqual(await see(shop,id),[false,2-i]);
+    const answer=await check(id,{food:305,search:0,category:'ON_TRACK'});
+    assert.match(answer,/current rider search has taken [0-4] sec\..*ready for 5 min/);
+    assert.doesNotMatch(answer,/needs attention/);
+    // The new search can be late too, by the same limits.
+    set(id,{search_started_ms:185});
+    await check(id,{food:305,search:185,category:'DISPATCH_DELAY'});
+    set(id,{search_started_ms:301});
+    await dispatch();
+    assert.deepEqual(await see(shop,id),[true,2-i]);
+  }
+  assert.deepEqual(code(await again(shop,id)),[409,'RETRY_LIMIT']);
+  await check(id,{food:305,search:301,category:'DISPATCH_DELAY'});
+});
+
+test('the latest start counts: readiness, a lost rider or a repeated search, never an expired offer',async t=>{
+  const {c,ravi,shop,order,dispatch,again,online,set,event,ready,check}=await timing(t);
+  const offers=async()=>(await ravi.json('GET',`riders/${ravi.id}/offers`)).body.offers;
+  const available=on=>ravi.json('POST',`riders/${ravi.id}/availability`,{available:on});
+  const id=await order('ACCEPTED','READY');
+  ready(id,400);
+  await dispatch();
+  await again(shop,id);
+  set(id,{search_started_ms:100});
+  // An offer that nobody answers belongs to the same search.
+  await online();
+  await dispatch();
+  const [offer]=await offers();
+  sql(c.db,`UPDATE offers SET expires_ms=${NOW} WHERE id=?`,offer.offer_id).all();
+  await dispatch();
+  assert.equal(c.db.prepare("SELECT count(*) n FROM order_events WHERE event_type='OFFER_EXPIRED'").first().n,1);
+  await check(id,{food:400,search:100,category:'ON_TRACK'});
+  // Neither does one that is withdrawn.
+  await available(false);
+  await check(id,{food:400,search:100,category:'ON_TRACK'});
+  // A rider who accepted and left does start a new search.
+  await available(true);
+  await dispatch();
+  assert.equal((await ravi.json('POST',`riders/${ravi.id}/offers/${(await offers())[0].offer_id}/accept`,{})).status,200);
+  await available(false);
+  await check(id,{food:400,search:0,category:'ON_TRACK'});
+  event(id,'RIDER_ASSIGNMENT_REVOKED',310);
+  set(id,{search_started_ms:390});
+  await dispatch();
+  await check(id,{food:400,search:310,category:'DISPATCH_DELAY'});
+  await again(shop,id);
+  await check(id,{food:400,search:0,category:'ON_TRACK'});
+});
+
+test('dispatch gives up by the same clock that the delay check shows',async t=>{
+  const {ravi,order,see,dispatch,set,event,ready,check,online,shop}=await timing(t);
+  for(const [name,change] of [
+    ['readiness',(id,s)=>ready(id,s)],
+    ['a repeated search',(id,s)=>{ ready(id,900); set(id,{search_started_ms:s}); }],
+    ['a lost rider',(id,s)=>{ ready(id,900); event(id,'RIDER_ASSIGNMENT_REVOKED',s); }],
+    ['a lost rider after a repeated search',(id,s)=>{ ready(id,900); set(id,{search_started_ms:800}); event(id,'RIDER_ASSIGNMENT_REVOKED',s); }],
+    ['a repeated search after a lost rider',(id,s)=>{ ready(id,900); event(id,'RIDER_ASSIGNMENT_REVOKED',800); set(id,{search_started_ms:s}); }],
+  ]) {
+    const id=await order('ACCEPTED','READY');
+    if(name.includes('lost rider')) {
+      await ravi.json('POST',`riders/${ravi.id}/availability`,{available:true});
+      await online();
+      await dispatch();
+      const {offers}=(await ravi.json('GET',`riders/${ravi.id}/offers`)).body;
+      await ravi.json('POST',`riders/${ravi.id}/offers/${offers.find(o=>o.order_id===id).offer_id}/accept`,{});
+    }
+    await ravi.json('POST',`riders/${ravi.id}/availability`,{available:false});
+    for(const [seconds,ended] of [[290,false],[301,true]]) {
+      change(id,seconds);
+      await dispatch();
+      assert.equal((await see(shop,id))[0],ended,`${name}, ${seconds} seconds`);
+      await check(id,{food:name==='readiness'?seconds:900,search:seconds,category:'DISPATCH_DELAY'});
+    }
+    await shop.json('POST',`orders/${id}/status`,{status:'CANCELLED'});
+  }
+});
+
+test('an order from before the history began has no known search, until someone starts one',()=>{
+  const now=10_000_000,old={status:'READY',payment_id:'p',rider_id:null,created_ms:1,ready_ms:now-400_000,now_ms:now};
+  const unknown=classifyDelay(old);
+  assert.deepEqual([unknown.food_ready_seconds,unknown.assignment_wait_seconds,unknown.delay_category],[400,null,'UNKNOWN']);
+  const started=classifyDelay({...old,search_started_ms:now-7_000});
+  assert.deepEqual([started.food_ready_seconds,started.assignment_wait_seconds,started.delay_category],[400,7,'ON_TRACK']);
+  // Once a rider has the order, nobody is searching.
+  assert.equal(classifyDelay({...old,rider_id:'r',seen_ms:now,search_started_ms:now-7_000}).assignment_wait_seconds,null);
 });

@@ -9,7 +9,9 @@ import { OrdersTable } from '../src/components/OrdersTable';
 import { SupportPanel } from '../src/components/SupportPanel';
 import { ErrorBoundary } from '../src/components/ui';
 import { ApiClient, ApiError, parseSupport } from '../src/live/api';
+import type { LatLng } from '../src/domain/geo';
 import { liveOrderDetail, LiveSession } from '../src/live/session';
+import { liveMapModel } from '../src/map/model';
 import { SimEngine } from '../src/sim/engine';
 import { simOrderDetail } from '../src/sim/selectors';
 import { useConversation, type AskSupport } from '../src/state/conversation';
@@ -112,6 +114,22 @@ describe('order inspector', () => {
     inspect(detail);
     expect(screen.getByText('No estimate while the rider is offline')).toBeTruthy();
     expect(screen.getByText('Offline, 1m ago')).toBeTruthy();
+  });
+
+  it('draws and names no drop-off that the server hides', () => {
+    const rider = { rider_id: 'rider-1', rider_location: { lat: 28.6, lng: 77.2, seen_ms: 1000, online: true } };
+    const shown = (delivery_location: LatLng | null) => {
+      const detail = liveOrderDetail(
+        { stream: { kind: 'live' }, events: [], delay: null, health: { kind: 'unknown' }, order: order({ status: 'PICKED_UP', ...rider, delivery_location }) },
+        5_000,
+      );
+      if (!detail) throw new Error('no detail');
+      return detail;
+    };
+    expect(liveMapModel(shown({ lat: 28.62, lng: 77.22 }))).toMatchObject({ drops: [{ location: { lat: 28.62 } }], legs: [{ kind: 'drop' }] });
+    expect(liveMapModel(shown(null))).toMatchObject({ riders: [{ id: 'rider-1' }], drops: [], legs: [] });
+    inspect(shown(null));
+    expect(screen.getByText('Drop-off').parentElement?.textContent).toContain('Not provided by the API');
   });
 
   it('moves between tabs with the arrow keys', async () => {

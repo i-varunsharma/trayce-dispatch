@@ -66,7 +66,7 @@ Open **Live order** and paste the two values. The script waits 20 seconds so you
 
 **Live demo.** Same sources as Live order, plus the restaurant, both riders, offers and the order's recorded events with their own times. The demo runner reads those from the sample's own backend, because the public API has no endpoint for them. People, payments and GPS are synthetic. Delay limits are shorter than normal, so a step can become late while you watch.
 
-**Account.** Same sources as Live order, plus a list of the orders that account may see. Customers see the menu of the restaurant they chose, restaurants their own. Prices come from the backend, which refuses an order whose total is out of date. Riders also see their own offers, with the restaurant, both distances and the rough delivery area. "Go online" sends the area on the rider's account, not live GPS. Switching it off tells the backend at once, and the switch always shows what the backend thinks.
+**Account.** Same sources as Live order, plus a list of the orders that account may see. Customers see the menu of the restaurant they chose, restaurants their own. Prices come from the backend, which refuses an order whose total is out of date. An order that is sent but not yet paid is remembered in `localStorage`, so the same cart does not become a second order after a reload. Riders also see their own offers, with the restaurant, both distances and the rough delivery area. "Go online" sends the area on the rider's account, not live GPS. Switching it off tells the backend at once, and the switch always shows what the backend thinks.
 
 Lines on the map are straight. They are not road routes, and the legend says so.
 
@@ -87,7 +87,7 @@ Live    fetch stream ─▶ SseParser ─▶ parseOrder ─▶ LiveSession ─�
 | `src/sim` | The simulated world. No React, no network, no real clock |
 | `src/live` | API client, response validation, event stream, reconnection, token checks |
 | `src/sample` | Live demo client and state. Holds the sample's key in memory only |
-| `src/account` | Sign-up, login, menu and order requests. The login cookie is HttpOnly, so this code cannot read it |
+| `src/account` | Sign-up, login, menu and order requests. `checkout.ts` remembers unsettled orders. The login cookie is HttpOnly, so this code cannot read it |
 | `src/map` | MapLibre scene, updated directly instead of through React |
 | `src/state` | View models and hooks. Both modes produce the same `OrderDetail`, so one inspector serves both |
 | `src/components` | The interface |
@@ -114,6 +114,9 @@ Nothing is required. To change a value, copy `.env.example` to `.env.local`. Eve
 - A dropped stream retries after 1, 2, 4 and up to 30 seconds, with random jitter. After 40 silent seconds the client assumes the link is dead, because the backend sends a keepalive after 15 idle seconds.
 - It does not retry 400, 401, 403 or 404. After a 429 it waits a minute. It stops when the order closes or the token expires.
 - The token stays in memory. It is never written to storage, a URL or a log, and it is dropped on disconnect, on switching to the demo and on reload.
+- The only thing the page writes to browser storage is an unsettled order of a logged-in customer: its idempotency key, the restaurant, dish IDs, quantities, the total, the time and the order ID. It is removed when the payment is confirmed, and ignored after a day.
+- An order without a destination is valid only if the backend sends `null` for it. Then the page shows a dash and draws no drop-off.
+- A rider's page drops an address after a delivery, going offline or logging out, also when the answer got lost. The status stays as it was until the backend confirms a new one. A list that was asked for earlier cannot bring the address back.
 - Only customer tokens are accepted. Admin, rider and restaurant tokens are refused in the browser before any request.
 
 Endpoints the dashboard would need in order to show a real fleet are listed in the [integration report](docs/INTEGRATION.md).
@@ -124,12 +127,12 @@ Endpoints the dashboard would need in order to show a real fleet are listed in t
 - Records are replaced, never mutated. Unchanged rows keep their identity, so `React.memo` skips them.
 - Riders move on the map through one animation loop outside React. The loop stops when nothing is moving.
 - Memory is bounded: 300 events (80 drawn), 60 closed orders, 120 chart samples and 40 open orders before new arrivals pause.
-- The map (270 kB gzipped, plus a 144 kB worker) and chart (115 kB) load separately from the main bundle (116 kB).
+- The map (270 kB gzipped, plus a 144 kB worker) and chart (115 kB) load separately from the main bundle (122 kB).
 - A background tab does not catch up on lost time. At most one real second is simulated on return.
 
 ## Deploy on Vercel
 
-The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app) redeploys on every push to `main`. To host your own:
+The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app) redeploys on every push to `main`. On 2 January 2027 it still shows the version of 26 December 2026, without login, because the project's Root Directory is still `dashboard`. See [what runs where](../README.md#what-runs-where). To host your own:
 
 1. Import the repository and set **Root Directory** to `frontend`. Leave "Include source files outside of the Root Directory" at its default. The build does not need them.
 2. Deploy. No environment variables are needed, because the defaults already point at the production backend. To state them explicitly, set:

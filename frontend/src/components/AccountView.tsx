@@ -124,8 +124,14 @@ function Orders(props: {
                     {role === 'rider' && <td data-label="Pick up at">{shop.name}, {areaName(shop.location)}</td>}
                     {role === 'rider' && (
                       <td data-label="Deliver to">
-                        {areaName(order.delivery_location)}{' '}
-                        <span className="num text-ink-2">({order.delivery_location.lat.toFixed(4)}, {order.delivery_location.lng.toFixed(4)})</span>
+                        {order.delivery_location ? (
+                          <>
+                            {areaName(order.delivery_location)}{' '}
+                            <span className="num text-ink-2">({order.delivery_location.lat.toFixed(4)}, {order.delivery_location.lng.toFixed(4)})</span>
+                          </>
+                        ) : (
+                          '–'
+                        )}
                       </td>
                     )}
                     <td data-label="Total" className="num right">{formatMoney(order.total)}</td>

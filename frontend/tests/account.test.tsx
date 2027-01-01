@@ -2,10 +2,12 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseAccount, type Dish } from '../src/account/client';
+import { parseAccount, type AccountClient, type Dish } from '../src/account/client';
+import { AccountStore } from '../src/account/store';
 import { App } from '../src/App';
 import type { OrderSnapshot } from '../src/domain/order';
 import { InvalidResponseError } from '../src/live/api';
+import { GatewayError } from '../src/live/gateway';
 import { frame, order, socket, supportBody } from './helpers';
 
 vi.mock('../src/map/DispatchMap', () => ({ default: () => <div data-testid="map" /> }));
@@ -33,7 +35,7 @@ function server(role = 'customer', loggedIn = false) {
     /** As the real server keeps them: by idempotency key, with the exact request. */
     placed: new Map<string, { request: string; order: OrderSnapshot }>(),
     /** The request arrives, but its answer is lost. */
-    lost: false, online: false,
+    lost: false, payLost: false, online: false,
     menus: { 'shop-1': [thali], 'shop-2': [], 'actor-1': [thali] } as Record<string, Dish[]>,
     fault: null as ((path: string) => Response | null) | null,
   };
@@ -71,6 +73,12 @@ function server(role = 'customer', loggedIn = false) {
         state.placed.set(key, entry);
         return state.lost ? new Response('', { status: 502 }) : Response.json(entry.order, { status });
       }
+      const paying = [...state.placed.values()].find((entry) => path === `/api/orders/${entry.order.id}/pay`);
+      if (paying) {
+        if (paying.order.status !== 'PLACED') return fail(409, 'PAYMENT_CONFLICT');
+        paying.order = { ...paying.order, paid: true };
+        return state.payLost ? new Response('', { status: 502 }) : Response.json(paying.order);
+      }
       const shop = /^\/api\/restaurants\/([^/]+)\/menu/.exec(path)?.[1];
       if (shop && init.method === 'GET') return Response.json({ restaurant_id: shop, items: state.menus[shop] ?? [] });
       if (path.endsWith('/availability')) state.online = body['available'] as boolean;
@@ -95,12 +103,14 @@ const label = () => screen.getByRole('region', { name: 'Data source' }).textCont
 
 beforeEach(() => {
   location.hash = '';
+  localStorage.clear();
   Element.prototype.scrollIntoView = () => undefined;
   vi.stubGlobal('matchMedia', (query: string) => ({
     matches: !query.includes('reduce'), addEventListener: () => undefined, removeEventListener: () => undefined,
   }));
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -368,6 +378,227 @@ describe('logged in', () => {
       await userEvent.click(screen.getByRole('button', { name: `Order for ₹${price}` }));
       await waitFor(() => { expect(paid()).toHaveLength(1); });
       expect([...state.placed.values()].map((entry) => entry.order.total)).toEqual([180, price]);
+    });
+  });
+
+  // A reload throws away everything the page holds. Only the browser's storage and the server stay.
+  describe('when the page is reloaded before an order is settled', () => {
+    const two = [{ id: 'shop-1', name: 'Corner Kitchen' }, { id: 'shop-2', name: 'New Place' }];
+    async function shopping() {
+      const all = server('customer', true);
+      all.state.me = profile('customer', { restaurants: two });
+      all.state.menus['shop-2'] = [{ ...thali, id: 'dish-9', name: 'Lassi', price: 60 }];
+      const reload = async () => {
+        cleanup();
+        open();
+        await screen.findByLabelText('Restaurant');
+      };
+      /** Builds the cart from nothing and presses the button. */
+      const order = async (shop = 'Corner Kitchen', dish = 'Veg thali') => {
+        await userEvent.selectOptions(screen.getByLabelText('Restaurant'), shop);
+        await userEvent.click(await screen.findByRole('button', { name: `Add one ${dish}` }));
+        await userEvent.click(screen.getByRole('button', { name: /^Order for/ }));
+      };
+      const done = () => screen.findByText('Choose at least one dish.');
+      const says = async (text: string) => {
+        await waitFor(() => { expect(screen.getByRole('alert').textContent).toContain(text); });
+      };
+      const paid = () => all.changes().filter((path) => path.endsWith('/pay')).length;
+      const sent = () => all.calls.filter(({ path, init }) => path === '/api/orders' && init.method === 'POST')
+        .map(({ init, body }) => ({ key: new Headers(init.headers).get('idempotency-key') ?? '', total: body['total'] }));
+      const lose = async () => {
+        all.state.lost = true;
+        await order();
+        await says('not clear whether your order arrived');
+        all.state.lost = false;
+      };
+      await reload();
+      return { ...all, reload, order, done, says, paid, sent, lose };
+    }
+
+    it('gets the same order after a lost answer, and pays it once', async () => {
+      const { state, reload, order, done, paid, sent, lose } = await shopping();
+      await lose();
+      expect(screen.getByRole('alert').textContent).toMatch(/same dishes.*also after a reload/);
+      await reload();
+      await order();
+      await done();
+      expect([state.placed.size, paid()]).toEqual([1, 1]);
+      expect(sent()[1]).toEqual(sent()[0]);
+      // Settled, so the same dishes are now a new order.
+      expect(localStorage).toHaveLength(0);
+      await reload();
+      await order();
+      await done();
+      expect([state.placed.size, paid()]).toEqual([2, 2]);
+    });
+
+    it('has saved the attempt before the request leaves, and nothing personal with it', async () => {
+      const { state, order, done } = await shopping();
+      const everything = () => JSON.stringify(Object.keys(localStorage).map((name) => [name, localStorage.getItem(name)]));
+      const stored: string[] = [];
+      state.fault = (path) => {
+        if (path === '/api/orders') stored.push(everything());
+        return null;
+      };
+      state.lost = true;
+      await order();
+      await screen.findByRole('alert');
+      const key = [...state.placed.keys()][0] ?? 'none';
+      const saved = stored.find((text) => text.includes(key)) ?? '';
+      expect(saved).toContain('dish-1');
+      const records = JSON.parse(localStorage.getItem('trayce-checkout-actor-1') ?? '[]') as object[];
+      expect(records.map((record) => Object.keys(record).sort())).toEqual([['key', 'lines', 'orderId', 'shopId', 'startedMs', 'total']]);
+      expect(everything()).not.toMatch(/@|Asha|token|password|Corner|thali/i);
+      expect(sessionStorage).toHaveLength(0);
+      state.lost = false;
+      await userEvent.click(screen.getByRole('button', { name: 'Order for ₹180' }));
+      await done();
+    });
+
+    it.each([['arrived', true], ['never arrived', false]])('does not order twice when a payment whose answer was lost %s', async (_, arrives) => {
+      const { state, reload, order, done, says, paid } = await shopping();
+      state.payLost = arrives;
+      state.fault = (path) => (!arrives && path.endsWith('/pay') ? new Response('', { status: 502 }) : null);
+      await order();
+      await says('did not confirm the payment');
+      expect(screen.getByRole('alert').textContent).toContain('You do not need to order again');
+      state.payLost = false;
+      state.fault = null;
+      await reload();
+      await order();
+      if (arrives) await says('had arrived after all');
+      else await done();
+      expect(state.placed.size).toBe(1);
+      expect(paid()).toBe(arrives ? 1 : 2);
+      expect([...state.placed.values()][0]?.order.paid).toBe(true);
+    });
+
+    it('treats the dishes as a new order once the customer has paid from the list', async () => {
+      const { state, reload, order, done, says } = await shopping();
+      state.fault = (path) => (path.endsWith('/pay') ? new Response('', { status: 502 }) : null);
+      await order();
+      await says('did not confirm the payment');
+      state.fault = null;
+      state.orders = [...state.placed.values()].map((entry) => entry.order);
+      await reload();
+      await userEvent.click(await screen.findByRole('button', { name: /^Pay ₹180/ }));
+      await waitFor(() => { expect(localStorage).toHaveLength(0); });
+      await waitFor(() => { expect(screen.getByRole('button', { name: 'Order' }).getAttribute('aria-disabled')).toBe('true'); });
+      await order();
+      await done();
+      expect(state.placed.size).toBe(2);
+    });
+
+    it('still knows cart A after cart B and a reload', async () => {
+      const { state, reload, order, done, paid, sent, lose } = await shopping();
+      await lose();
+      await order('New Place', 'Lassi');
+      await done();
+      await reload();
+      await order();
+      await done();
+      expect([state.placed.size, paid()]).toEqual([2, 2]);
+      const [a, b, again] = sent();
+      expect([again, a?.key === b?.key]).toEqual([a, false]);
+    });
+
+    it.each([
+      ['was paid from the list', { paid: true }, 180],
+      ['was cancelled', { status: 'CANCELLED' }, 180],
+      ['cost less than the menu asks now', {}, 220],
+    ] as const)('neither pays nor repeats an order that %s', async (_, change, price) => {
+      const { state, reload, order, says, paid, sent, lose } = await shopping();
+      await lose();
+      for (const entry of state.placed.values()) entry.order = { ...entry.order, ...change };
+      state.menus['shop-1'] = [{ ...thali, price }];
+      await reload();
+      await order();
+      await says('had arrived after all');
+      expect([state.placed.size, paid()]).toEqual([1, 0]);
+      expect(sent()[1]?.total).toBe(180);
+      // The customer knows now. Pressing again is a decision for another one.
+      await userEvent.click(screen.getByRole('button', { name: `Order for ₹${price}` }));
+      await waitFor(() => { expect([state.placed.size, paid()]).toEqual([2, 1]); });
+    });
+
+    it('asks again when the price changed and the first try never arrived', async () => {
+      const { state, calls, reload, order, done, says, paid, sent } = await shopping();
+      const ordering = () => calls.at(-1)?.path === '/api/orders' && calls.at(-1)?.init.method === 'POST';
+      state.fault = () => (ordering() ? new Response('', { status: 502 }) : null);
+      await order();
+      await says('not clear whether your order arrived');
+      state.menus['shop-1'] = [{ ...thali, price: 220 }];
+      state.fault = () => (ordering() ? fail(409, 'PRICE_CHANGED') : null);
+      await reload();
+      await order();
+      await says('A price on this menu has just changed');
+      expect(paid()).toBe(0);
+      state.fault = null;
+      await userEvent.click(screen.getByRole('button', { name: 'Order for ₹220' }));
+      await done();
+      expect(sent().map(({ total }) => total)).toEqual([180, 180, 220]);
+      expect(sent()[2]?.key).not.toBe(sent()[0]?.key);
+    });
+
+    it('never uses the attempt of another customer, and keeps it for its owner', async () => {
+      const { state, reload, order, done, sent, lose } = await shopping();
+      await lose();
+      const owner = state.me;
+      await userEvent.click(screen.getByRole('button', { name: 'Log out' }));
+      await screen.findByLabelText('Email');
+      state.me = profile('customer', { id: 'actor-2', name: 'Bina', restaurants: two });
+      await logIn();
+      await screen.findByRole('heading', { name: 'Bina, Customer' });
+      await order();
+      await done();
+      expect(state.placed.size).toBe(2);
+      state.me = owner;
+      await reload();
+      await order();
+      await done();
+      expect(state.placed.size).toBe(2);
+      const [first, other, again] = sent();
+      expect([again, first?.key === other?.key]).toEqual([first, false]);
+    });
+
+    it.each(['{', 'null', '[1,null,{}]', '[{"key":"x","shopId":"shop-1","lines":[{"dishId":"dish-1","quantity":1}],"total":1,"startedMs":1,"orderId":null}]'])(
+      'orders normally when the stored text is %s', async (text) => {
+        localStorage.setItem('trayce-checkout-actor-1', text);
+        const { state, order, done, sent } = await shopping();
+        await order();
+        await done();
+        expect([state.placed.size, sent()[0]?.total]).toEqual([1, 180]);
+        expect(sent()[0]?.key).toMatch(/^[0-9a-f-]{36}$/);
+      });
+
+    it('does not get stuck on a key that the server knows with other details', async () => {
+      const { state, reload, order, done, says, paid, lose } = await shopping();
+      await lose();
+      // As if another version of this page had sent the dishes in another form.
+      for (const entry of state.placed.values()) entry.request = '{}';
+      await reload();
+      await order();
+      await says('had arrived after all');
+      expect([state.placed.size, paid()]).toEqual([1, 0]);
+      await userEvent.click(screen.getByRole('button', { name: 'Order for ₹180' }));
+      await done();
+      expect([state.placed.size, paid()]).toEqual([2, 1]);
+    });
+
+    it('works without browser storage, and then promises less', async () => {
+      const closed = () => { throw new DOMException('denied', 'SecurityError'); };
+      vi.stubGlobal('localStorage', { getItem: closed, setItem: closed, removeItem: closed });
+      const { state, order, done, paid } = await shopping();
+      state.lost = true;
+      await order();
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toMatch(/before you reload/);
+      expect(alert.textContent).not.toMatch(/also after a reload/);
+      state.lost = false;
+      await userEvent.click(screen.getByRole('button', { name: 'Order for ₹180' }));
+      await done();
+      expect([state.placed.size, paid()]).toEqual([1, 1]);
     });
   });
 
@@ -655,6 +886,243 @@ describe('logged in', () => {
     const row = within(await screen.findByRole('row', { name: /Corner Kitchen/ }, { timeout: 4000 }));
     expect(row.getByText('Corner Kitchen, Sector 29')).toBeTruthy();
     expect(row.getByText('(28.4951, 77.0878)').parentElement?.textContent).toBe('Cyber City (28.4951, 77.0878)');
+  });
+
+  it('shows no destination once an order is delivered or cancelled', async () => {
+    const { state } = server('rider', true);
+    state.orders = ['DELIVERED', 'CANCELLED'].map((status, i) =>
+      order({ id: `${i}f0c9a52-1111-4222-8333-444455556666`, status: status as 'DELIVERED', rider_id: 'actor-1', delivery_location: null }));
+    open();
+    const rows = await screen.findAllByRole('row', { name: /Corner Kitchen/ });
+    expect(rows.map((row) => row.querySelector('[data-label="Deliver to"]')?.textContent)).toEqual(['–', '–']);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('forgets a destination with the delivery, even if the server then stops answering', async () => {
+    const { state } = server('rider', true);
+    state.orders = [order({ status: 'PICKED_UP', rider_id: 'actor-1', delivery_location: { lat: 28.49512, lng: 77.08783 } })];
+    open();
+    await screen.findByText('(28.4951, 77.0878)');
+    let delivered = false;
+    state.fault = (path) => {
+      if (delivered) return new Response('', { status: 502 });
+      delivered = path.endsWith('/status');
+      return null;
+    };
+    await userEvent.click(screen.getByRole('button', { name: /^Deliver/ }));
+    await waitFor(() => { expect(screen.queryByText('(28.4951, 77.0878)')).toBeNull(); });
+    expect(await screen.findByText(/Showing the last known orders/)).toBeTruthy();
+    expect(document.body.innerHTML).not.toContain('28.4951');
+  });
+
+  // The address leaves with the press on Deliver, whatever becomes of the answer. Only the server brings it back.
+  describe('when nobody knows whether a delivery was recorded', () => {
+    const EXACT = '(28.4951, 77.0878)';
+    const OTHER = '(28.4672, 77.0818)';
+    const first = order({ status: 'PICKED_UP', rider_id: 'actor-1', delivery_location: { lat: 28.49512, lng: 77.08783 } });
+    const second = order({ id: '4f0c9a52-1111-4222-8333-444455556666', status: 'PICKED_UP', rider_id: 'actor-1', delivery_location: { lat: 28.4672, lng: 77.0818 } });
+    const delivered = { ...first, status: 'DELIVERED' as const, delivery_location: null };
+    const list = (...orders: OrderSnapshot[]) => Response.json({ orders: orders.map((item) => ({ restaurant: kitchen, ...item })) });
+    const gone = () => new Response('', { status: 502 });
+
+    /** A rider with two orders on the bike. The test itself answers each delivery and each list, in any order. */
+    async function riding() {
+      const { state } = server('rider', true);
+      state.orders = [first, second];
+      open();
+      await screen.findByText(EXACT);
+      const answering = fetch;
+      const lists: ((answer: Response) => void)[] = [];
+      const deliveries: ((answer: Response) => void)[] = [];
+      vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) => {
+        const waiting = url.endsWith('/api/orders') ? lists : url.endsWith('/status') ? deliveries : null;
+        return waiting ? new Promise<Response>((resolve) => waiting.push(resolve)) : answering(url, init);
+      });
+      const row = (id: string) => within(screen.getByRole('button', { name: new RegExp(`^Deliver\\s*${id.slice(0, 8)}`) }).closest('tr') as HTMLElement);
+      return {
+        lists, deliveries, row,
+        deliver: async () => {
+          await userEvent.click(row(first.id).getByRole('button'));
+          await waitFor(() => { expect(deliveries).toHaveLength(1); });
+        },
+        /** Waits for the list request number `n`, then answers it. */
+        answer: async (n: number, response: Response) => {
+          await waitFor(() => { expect(lists.length).toBeGreaterThanOrEqual(n); }, { timeout: 4000 });
+          await act(async () => {
+            lists[n - 1]?.(response);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          });
+        },
+        settle: (response: Response) => act(async () => {
+          deliveries[0]?.(response);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }),
+      };
+    }
+
+    it('hides that address and no other, while every refresh fails too', async () => {
+      const { deliver, settle, answer, row } = await riding();
+      await deliver();
+      await settle(gone());
+      // Before any refresh has answered, and after the first two have failed.
+      for (const refresh of [0, 1, 2]) {
+        if (refresh) await answer(refresh, gone());
+        expect(screen.queryByText(EXACT)).toBeNull();
+        expect(document.body.innerHTML).not.toMatch(/28\.4951|77\.0878/);
+        expect(screen.getByText(OTHER)).toBeTruthy();
+      }
+      // Nothing was confirmed, so the page must not say that it was. The rider can press again.
+      expect(screen.queryByText('Delivered')).toBeNull();
+      expect(row(first.id).getByText('On the way')).toBeTruthy();
+      expect(screen.getAllByRole('alert').map(({ textContent }) => textContent).join()).toContain('not clear whether the delivery was recorded');
+      // It was. The next answer that does arrive says so, and has no address either.
+      await answer(3, list(delivered, second));
+      expect(await screen.findByText('Delivered')).toBeTruthy();
+      expect(screen.queryByText(EXACT)).toBeNull();
+      expect(screen.getByText(OTHER)).toBeTruthy();
+    }, 12_000);
+
+    it('shows it again once a list asked for afterwards says that the order is still on its way', async () => {
+      const { deliver, settle, answer, row } = await riding();
+      await deliver();
+      await settle(gone());
+      await answer(1, gone());
+      expect(screen.queryByText(EXACT)).toBeNull();
+      await answer(2, list(first, second));
+      expect(row(first.id).getByText(EXACT)).toBeTruthy();
+    }, 12_000);
+
+    it('ignores a list that was asked for before the press, whenever it arrives', async () => {
+      const { deliver, settle, answer, lists } = await riding();
+      // The regular refresh is on its way when the rider presses Deliver.
+      await waitFor(() => { expect(lists).toHaveLength(1); }, { timeout: 4000 });
+      await deliver();
+      await settle(gone());
+      await answer(1, list(first, second));
+      expect(screen.queryByText(EXACT)).toBeNull();
+      await answer(2, gone());
+      expect(screen.queryByText(EXACT)).toBeNull();
+      expect(screen.getByText(OTHER)).toBeTruthy();
+    }, 12_000);
+
+    it.each([
+      ['another browser delivered it before', 409, 'INVALID_TRANSITION', false],
+      ['it is not theirs any more', 403, 'FORBIDDEN', false],
+      ['the server failed half-way', 500, 'INTERNAL', false],
+      // These two refuse before anybody looks at the order, so the food still has to get there.
+      ['the limit was reached', 429, 'RATE_LIMITED', true],
+      ['the server was too busy', 503, 'BUSY', true],
+    ])('after a refusal because %s, trusts only an answer that leaves the order alone', async (_, status, code, stays) => {
+      const { deliver, settle, answer } = await riding();
+      await deliver();
+      await settle(fail(status, code));
+      await answer(1, gone());
+      expect(screen.queryByText(EXACT) !== null).toBe(stays);
+      expect(screen.getByText(OTHER)).toBeTruthy();
+      expect(screen.queryByText('Delivered')).toBeNull();
+    }, 12_000);
+
+    it.each([
+      ['going offline', 'checkbox', 'Go online', '/availability'],
+      ['logging out', 'button', 'Log out', '/logout'],
+    ])('treats a lost answer to %s the same way, for orders not picked up yet', async (_, role, name, path) => {
+      const { state } = server('rider', true);
+      state.me = profile('rider', { online: true });
+      state.online = true;
+      state.orders = [{ ...first, status: 'READY' }, second];
+      open();
+      await screen.findByText(EXACT);
+      // The answer is lost, and the list never answers at all.
+      const answering = fetch;
+      vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) =>
+        url.endsWith(path) ? Promise.resolve(gone()) : url.endsWith('/api/orders') ? new Promise<Response>(() => undefined) : answering(url, init));
+      await userEvent.click(screen.getByRole(role, { name }));
+      await waitFor(() => { expect(screen.queryByText(EXACT)).toBeNull(); });
+      expect(screen.getByText(OTHER)).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Asha, Rider' })).toBeTruthy();
+    });
+
+    it('stays hidden at whatever step the older list arrives', async () => {
+      vi.useFakeTimers();
+      const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+      for (let step = 0; step < 20; step++) {
+        const lists: { resolve: (items: unknown) => void; reject: (error: unknown) => void }[] = [];
+        let lose: (error: unknown) => void = () => undefined;
+        const client = {
+          baseUrl: '/backend', me: () => Promise.resolve(parseAccount(profile('rider'))),
+          work: () => Promise.resolve({ online: false, offers: [] }), sendLocation: () => Promise.resolve(),
+          orders: () => new Promise((resolve, reject) => lists.push({ resolve, reject })),
+          setStatus: () => new Promise((_, reject) => { lose = reject; }),
+        };
+        const store = new AccountStore(client as unknown as AccountClient);
+        await store.enter();
+        const items = [{ order: first, shop: kitchen, delay: null }];
+        lists[0]?.resolve(items);
+        await later(3000);
+        expect(lists).toHaveLength(2);
+        // The lost answer and the older list arrive in one instant, this many promises apart.
+        const done = store.setStatus(first.id, 'DELIVERED');
+        lose(new GatewayError('UNREACHABLE', ''));
+        for (let i = 0; i < step; i++) await Promise.resolve();
+        lists[1]?.resolve(items);
+        await later();
+        expect(lists).toHaveLength(3);
+        lists[2]?.reject(new GatewayError('UNREACHABLE', ''));
+        await done;
+        const state = store.getState();
+        expect(state.kind === 'logged-in' && state.orders?.map((item) => [item.order.status, item.order.delivery_location]), `step ${step}`)
+          .toEqual([['PICKED_UP', null]]);
+        store.leave();
+      }
+    });
+  });
+
+  it('hides where an order goes while it may have moved on, but not where carried food goes', async () => {
+    const { state } = server('rider', true);
+    state.me = profile('rider', { online: true });
+    state.online = true;
+    state.orders = [
+      order({ status: 'READY', rider_id: 'actor-1', delivery_location: { lat: 28.49512, lng: 77.08783 } }),
+      order({ id: '4f0c9a52-1111-4222-8333-444455556666', status: 'PICKED_UP', rider_id: 'actor-1', delivery_location: { lat: 28.4672, lng: 77.0818 } }),
+    ];
+    open();
+    await screen.findByText('(28.4951, 77.0878)');
+    // No answer, so the restaurant may have cancelled it or another rider may have it.
+    state.fault = () => new Response('', { status: 502 });
+    await waitFor(() => { expect(screen.queryByText('(28.4951, 77.0878)')).toBeNull(); }, { timeout: 4000 });
+    expect(screen.getByText('(28.4672, 77.0818)')).toBeTruthy();
+    state.fault = null;
+    expect(await screen.findByText('(28.4951, 77.0878)', {}, { timeout: 4000 })).toBeTruthy();
+    // Going offline hands it back. From here the list never answers, so the page has to know that by itself.
+    const answering = fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) =>
+      url.endsWith('/api/orders') ? new Promise<Response>(() => undefined) : answering(url, init));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Go online' }));
+    await waitFor(() => { expect(screen.queryByText('(28.4951, 77.0878)')).toBeNull(); });
+    expect(screen.getByText('(28.4672, 77.0818)')).toBeTruthy();
+  }, 10_000);
+
+  it('does not bring a destination back with a list that was asked for before the delivery', async () => {
+    const { state } = server('rider', true);
+    const exact = order({ status: 'PICKED_UP', rider_id: 'actor-1', delivery_location: { lat: 28.49512, lng: 77.08783 } });
+    state.orders = [exact];
+    open();
+    await screen.findByText('(28.4951, 77.0878)');
+    // From here the lists wait, so the test decides which answer comes first.
+    const lists: ((answer: Response) => void)[] = [];
+    const answering = fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) =>
+      url.endsWith('/api/orders') ? new Promise<Response>((resolve) => lists.push(resolve)) : answering(url, init));
+    const list = (item: OrderSnapshot) => Response.json({ orders: [{ restaurant: kitchen, ...item }] });
+    await waitFor(() => { expect(lists).toHaveLength(1); }, { timeout: 4000 });
+    await userEvent.click(screen.getByRole('button', { name: /^Deliver/ }));
+    await waitFor(() => { expect(lists).toHaveLength(2); });
+    lists[0]?.(list(exact));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(screen.queryByText('(28.4951, 77.0878)')).toBeNull();
+    lists[1]?.(list({ ...exact, status: 'DELIVERED', delivery_location: null }));
+    expect(await screen.findByText('Delivered')).toBeTruthy();
+    expect(screen.queryByText('(28.4951, 77.0878)')).toBeNull();
   });
 
   // The last column is who may cancel, as in changeStatus() in backend/api/orders.js.

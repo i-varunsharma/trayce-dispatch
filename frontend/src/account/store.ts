@@ -1,7 +1,8 @@
-import type { OrderStatus } from '../domain/order';
+import { isTerminal, type OrderSnapshot, type OrderStatus } from '../domain/order';
 import { ApiClient } from '../live/api';
 import { GatewayError } from '../live/gateway';
 import { LiveSession } from '../live/session';
+import { canonical, OpenCheckouts } from './checkout';
 import type { Account, AccountClient, AccountOrder, CartLine, Dish, NewAccount, RiderOffer, StaffRole } from './client';
 
 export type AccountState =
@@ -35,7 +36,10 @@ const MESSAGES: Record<string, string> = {
   RATE_LIMITED: 'Too many attempts. Wait a minute, then try again.',
   EMAIL_TAKEN: 'That email already has an account. Log in instead.',
   INVALID_INPUT: 'The server did not accept these details. Check each field and try again.',
-  ORDER_UNKNOWN: 'The server did not answer, so it is not clear whether your order arrived. Press Order again. It cannot be placed twice.',
+  ORDER_UNKNOWN: 'The server did not answer, so it is not clear whether your order arrived. Order the same dishes again to finish it. This browser remembers the first try for a day, also after a reload, so it does not become a second order.',
+  ORDER_UNKNOWN_UNSAVED: 'The server did not answer, so it is not clear whether your order arrived. Press Order again before you reload or close this page. This browser does not let the page save your first try, so after that only your order list shows whether it arrived.',
+  PAYMENT_UNKNOWN: 'Your order arrived, but the server did not confirm the payment. You do not need to order again. If the order in your list still has a Pay button, press that.',
+  DELIVERY_UNKNOWN: 'The server did not answer, so it is not clear whether the delivery was recorded. The address stays hidden until the server answers again. If the order is still on its way then, press Deliver again.',
   ORDER_EXISTS: 'Your earlier try had arrived after all. That order is in your list. Order again only if you want another one.',
   UNREACHABLE: 'The Trayce server did not answer. Try again in a moment. On your own computer, start it with npm start.',
   TEST_PAYMENTS_OFF: 'This server takes no test payments, so the order stays unpaid.',
@@ -54,16 +58,23 @@ const MESSAGES: Record<string, string> = {
   RETRY_LIMIT: 'This search was already repeated three times. You can still cancel the order.',
 };
 const codeOf = (error: unknown): string => (error instanceof GatewayError ? error.code : '');
+/** After these the change may or may not have happened. An answer that makes no sense has no code. */
+const unclear = (error: unknown): boolean => ['', 'UNREACHABLE', 'INTERNAL', 'WRITE_FAILED', 'WRITE_INTERRUPTED'].includes(codeOf(error));
+/** The server gives these answers only after it has looked for the order, so there is none. */
+const NO_ORDER = ['PRICE_CHANGED', 'ITEM_UNAVAILABLE', 'INVALID_INPUT'];
+/** The server refuses with these before it looks at the order, so nothing has changed. */
+const UNTOUCHED = ['RATE_LIMITED', 'BUSY'];
 const explain = (error: unknown): string =>
   MESSAGES[codeOf(error)] ?? 'That did not go through. Check the current state and try again.';
 
+const notPickedUp = ({ status }: OrderSnapshot): boolean => status === 'READY';
 /** Whose menu this person needs: the restaurant's own, or the one a customer can order from. */
 const firstShop = ({ role, id, testPayments, restaurants }: Account): string | null =>
   role === 'restaurant' ? id : role === 'customer' && testPayments ? (restaurants[0]?.id ?? null) : null;
 
 /**
  * The logged-in account. The server decides who that is on every request. This object
- * holds what is on screen, and drops all of it when the session ends. Only `attempts` stays.
+ * holds what is on screen, and drops all of it when the session ends. Only `checkouts` stays.
  */
 export class AccountStore {
   readonly live: LiveSession;
@@ -73,11 +84,12 @@ export class AccountStore {
   private scope = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pinged = 0;
+  private reads = 0;
   /**
-   * Orders sent but not confirmed yet, by person, restaurant and dishes. Trying the same order again repeats
-   * its request exactly, so the server answers with the order it already has. Any other order gets its own key.
+   * Trying an unsettled order again repeats its request exactly, so the server answers with the order it already
+   * has. Any other cart, restaurant or person gets its own key.
    */
-  private readonly attempts = new Map<string, { key: string; total: number }>();
+  private readonly checkouts = new OpenCheckouts();
   /** The last answer about this browser's login, for the header of the other views. */
   private member = false;
 
@@ -130,7 +142,7 @@ export class AccountStore {
   /** Only the server can end a session, so a failed request must not look like a logout. */
   async logOut(): Promise<void> {
     await this.run('log-out', async (signal) => {
-      await this.client.logOut(signal);
+      await this.givingUp(this.client.logOut(signal), notPickedUp);
       if (!signal.aborted) this.reset({ kind: 'logged-out', busy: false, problem: null });
     });
   }
@@ -139,20 +151,30 @@ export class AccountStore {
   async place(restaurantId: string, lines: CartLine[], total: number): Promise<boolean> {
     let placed = false;
     await this.run('place', async (signal) => {
-      const intent = JSON.stringify([this.loggedIn().account.id, restaurantId, lines]);
-      const attempt = this.attempts.get(intent) ?? { key: crypto.randomUUID(), total };
-      this.attempts.set(intent, attempt);
-      const order = await this.client.place(restaurantId, lines, attempt.total, attempt.key, signal).catch((error: unknown) => {
+      const { id } = this.loggedIn().account;
+      const cart = canonical(lines);
+      const attempt = this.checkouts.find(id, restaurantId, cart)
+        ?? { key: crypto.randomUUID(), shopId: restaurantId, lines: cart, total, startedMs: Date.now(), orderId: null };
+      // Before the request leaves. After that a crash, a reload or a lost answer may come at any moment.
+      const saved = this.checkouts.keep(id, attempt);
+      const order = await this.client.place(restaurantId, cart, attempt.total, attempt.key, signal).catch((error: unknown) => {
         const code = codeOf(error);
-        // The server looks for an earlier order before it compares prices, so there is none.
-        if (code === 'PRICE_CHANGED') this.attempts.delete(intent);
-        throw code === 'UNREACHABLE' || code === 'INTERNAL' ? new GatewayError('ORDER_UNKNOWN', '') : error;
+        if (NO_ORDER.includes(code) || code === 'KEY_CONFLICT') this.checkouts.settle(id, attempt.key);
+        // An older version of this page sent the same key with other details. So its order exists.
+        if (code === 'KEY_CONFLICT') throw new GatewayError('ORDER_EXISTS', '');
+        throw unclear(error) ? new GatewayError(saved ? 'ORDER_UNKNOWN' : 'ORDER_UNKNOWN_UNSAVED', '') : error;
       });
-      this.attempts.delete(intent);
-      // An earlier try had arrived, and has moved on or costs something else than the button said.
-      if (order.status !== 'PLACED' || order.paid || order.total !== total) throw new GatewayError('ORDER_EXISTS', '');
+      // An earlier try had arrived, and has moved on or costs something else than the button said. Say so and stop.
+      if (order.status !== 'PLACED' || order.paid || order.total !== total) {
+        this.checkouts.settle(id, attempt.key);
+        throw new GatewayError('ORDER_EXISTS', '');
+      }
       placed = true;
-      await this.client.pay(order.id, signal);
+      this.checkouts.keep(id, { ...attempt, orderId: order.id });
+      await this.client.pay(order.id, signal).catch((error: unknown) => {
+        throw unclear(error) ? new GatewayError('PAYMENT_UNKNOWN', '') : error;
+      });
+      this.checkouts.settle(id, attempt.key);
     });
     return placed;
   }
@@ -174,7 +196,11 @@ export class AccountStore {
   }
   /** For an order whose payment did not go through the first time. */
   pay(orderId: string): Promise<void> {
-    return this.run(orderId, (signal) => this.client.pay(orderId, signal));
+    return this.run(orderId, async (signal) => {
+      const { id } = this.loggedIn().account;
+      await this.client.pay(orderId, signal);
+      this.checkouts.settle(id, orderId);
+    });
   }
   /** Resolves to true once the restaurant or rider can log in. */
   async addStaff(role: StaffRole, person: NewAccount): Promise<boolean> {
@@ -186,7 +212,13 @@ export class AccountStore {
     return added;
   }
   setStatus(orderId: string, status: OrderStatus): Promise<void> {
-    return this.run(orderId, (signal) => this.client.setStatus(orderId, status, signal));
+    return this.run(orderId, async (signal) => {
+      const sent = this.client.setStatus(orderId, status, signal);
+      if (!isTerminal(status)) return sent;
+      await this.givingUp(sent, ({ id }) => id === orderId).catch((error: unknown) => {
+        throw status === 'DELIVERED' && unclear(error) ? new GatewayError('DELIVERY_UNKNOWN', '') : error;
+      });
+    });
   }
   searchAgain(orderId: string): Promise<void> {
     return this.run(orderId, (signal) => this.client.searchAgain(orderId, signal));
@@ -198,7 +230,8 @@ export class AccountStore {
   goOnline(online: boolean): Promise<void> {
     return this.run(online ? 'go-online' : 'go-offline', async (signal) => {
       const { id, location } = this.loggedIn().account;
-      await this.client.setAvailable(id, online, signal);
+      const sent = this.client.setAvailable(id, online, signal);
+      await (online ? sent : this.givingUp(sent, notPickedUp));
       if (online && location) await this.client.sendLocation(id, location, signal);
       this.pinged = Date.now();
       this.update({ online, offers: [] });
@@ -238,9 +271,11 @@ export class AccountStore {
     return true;
   }
 
+  /** Only the newest read counts. An older one may still say what was true before the last change. */
   private async read(): Promise<void> {
     clearTimeout(this.timer);
     const { signal } = this.scope;
+    const turn = ++this.reads;
     if (this.state.kind !== 'logged-in') return;
     const { account, online, orders: known, shopId } = this.state;
     // Food that is on its way keeps moving on the customer's map, also after the rider went offline.
@@ -257,13 +292,13 @@ export class AccountStore {
         // Until the admin adds the first restaurant, a customer is waiting for one to appear.
         account.role === 'customer' && !account.restaurants.length ? this.client.me(signal) : account,
       ]);
-      if (signal.aborted) return;
-      // The customer may have chosen another restaurant while this answer was on its way.
-      const same = this.loggedIn().shopId === shopId;
-      this.update({ orders, ...work, account: current, reachable: true, ...(same ? { menu, shopId: shopId ?? firstShop(current) } : {}) });
+      if (signal.aborted || turn !== this.reads) return;
+      this.update({ orders, ...work, account: current, reachable: true, menu, shopId: shopId ?? firstShop(current) });
     } catch (error) {
-      if (signal.aborted || this.ended(error)) return;
+      if (signal.aborted || this.ended(error) || turn !== this.reads) return;
       this.update({ reachable: false });
+      // These may be cancelled or with another rider by now. Food on the bike still has to get there.
+      this.hideDestinations(notPickedUp);
     }
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.read(), POLL_MS);
@@ -286,6 +321,28 @@ export class AccountStore {
     await this.read();
   }
 
+  /**
+   * For a change after which these orders are no longer the rider's. Without a clear answer it may have happened,
+   * so the destinations go as well. The status stays, because only the server can say that it changed.
+   */
+  private async givingUp(change: Promise<void>, which: (order: OrderSnapshot) => boolean): Promise<void> {
+    await change.catch((error: unknown) => {
+      if (!UNTOUCHED.includes(codeOf(error))) this.hideDestinations(which);
+      throw error;
+    });
+    this.hideDestinations(which);
+  }
+  /**
+   * The server tells a rider the exact destination only while they have the order. This page keeps it no longer.
+   * A list that is still on its way was asked for before this, so it does not count any more.
+   */
+  private hideDestinations(which: (order: OrderSnapshot) => boolean): void {
+    if (this.state.kind !== 'logged-in' || this.state.account.role !== 'rider' || !this.state.orders) return;
+    this.reads++;
+    this.update({
+      orders: this.state.orders.map((item) => (which(item.order) ? { ...item, order: { ...item.order, delivery_location: null } } : item)),
+    });
+  }
   private update(changes: Partial<LoggedIn>): void {
     if (this.state.kind === 'logged-in') this.set({ ...this.state, ...changes });
   }

@@ -6,7 +6,7 @@ Trayce coordinates food delivery from checkout to live tracking. The challenge m
 
 The dashboard opens on a simulated fleet that runs in your browser and is labelled as simulated. Its **Live order** tab follows one real order on this backend. See the [dashboard README](frontend/README.md).
 
-People can **[sign up and log in](#sign-up-and-log-in)** as a customer, restaurant, rider or admin and take a real order from placing to delivery. **[Try live demo](#try-live-demo)** shows the same journey with one click and no account, on a local copy only. Neither is on the hosted page yet.
+People can **[sign up and log in](#sign-up-and-log-in)** as a customer, restaurant, rider or admin and take a real order from placing to delivery. **[Try live demo](#try-live-demo)** shows the same journey with one click and no account, on a local copy only. Neither is on the hosted page yet. See [what runs where](#what-runs-where).
 
 **Stack** · Node.js 24, JavaScript modules, built-in HTTP, Web Crypto, SQLite WAL, worker threads and server-sent events. No external runtime packages in the backend. Optional Gemini function calling.
 
@@ -73,11 +73,12 @@ Done means the feature is built and the listed tests cover it. Partial means it 
 | Bonus · Surge | Done | [dispatch.js](backend/api/dispatch.js) | [pressure](backend/tests/pressure.test.js), [dispatch](backend/tests/dispatch.test.js) | Widens the search radius for a busy shop. Off unless SURGE_RADIUS_M is larger than RADIUS_M |
 | Bonus · Rate limiting | Done | [auth.js](backend/api/auth.js) | [hardening](backend/tests/hardening.test.js), [contract](backend/tests/contract.test.js), [dispatch](backend/tests/dispatch.test.js) | Counts live in one process and reset on restart. Behind a proxy, callers can share the test-login and webhook limits |
 | Local · Try live demo with four playable roles | Done, local only | [runner.js](backend/demo/runner.js), [session.js](backend/demo/session.js) | [demo](backend/tests/demo.test.js), [dashboard](frontend/tests/sample.test.tsx) | Needs `npm run demo:live`. At most four samples at once. Riders' GPS is synthetic and faster than real riding |
-| Accounts · Sign up, log in and log out with four roles | Done, not hosted yet | [accounts.js](backend/api/accounts.js), [0006_accounts.sql](database/migrations/0006_accounts.sql) | [accounts](backend/tests/accounts.test.js), [dashboard](frontend/tests/account.test.tsx) | No email verification, password change or password reset. Payment is a test payment. Login limits reset on restart |
-| Accounts · Kept apart from evaluation actors | Done, not hosted yet | [0007_account_side.sql](database/migrations/0007_account_side.sql), [dispatch.js](backend/api/dispatch.js) | [separation](backend/tests/separation.test.js) | One database holds both sides |
-| Accounts · Restaurant menus, priced by the server | Done, not hosted yet | [menu.js](backend/api/menu.js) | [menu](backend/tests/menu.test.js), [dashboard](frontend/tests/account.test.tsx) | Names and prices only: no photos, categories, stock counts, tax or delivery fee. Up to 100 dishes |
-| Accounts · Search for a rider again, and cancel buttons | Done, not hosted yet | [dispatch.js](backend/api/dispatch.js) | [search](backend/tests/search.test.js), [dashboard](frontend/tests/account.test.tsx) | Three repeats for each order. A repeat is counted on the order but is not an event in its history |
-| Accounts · Riders go offline by choice, and see the trip before accepting | Done, not hosted yet | [actors.js](backend/api/actors.js), [dispatch.js](backend/api/dispatch.js) | [rider](backend/tests/rider.test.js), [dashboard](frontend/tests/account.test.tsx) | Distances are straight lines. No decline button, so an unwanted offer has to expire |
+| Accounts · Sign up, log in and log out with four roles | Done. On the hosted backend, no page yet | [accounts.js](backend/api/accounts.js), [0006_accounts.sql](database/migrations/0006_accounts.sql) | [accounts](backend/tests/accounts.test.js), [dashboard](frontend/tests/account.test.tsx) | No email verification, password change or password reset. Payment is a test payment. Login limits reset on restart |
+| Accounts · Kept apart from evaluation actors | Done. On the hosted backend, no page yet | [0007_account_side.sql](database/migrations/0007_account_side.sql), [dispatch.js](backend/api/dispatch.js) | [separation](backend/tests/separation.test.js) | One database holds both sides |
+| Accounts · Restaurant menus, priced by the server | Done. On the hosted backend, no page yet | [menu.js](backend/api/menu.js) | [menu](backend/tests/menu.test.js), [dashboard](frontend/tests/account.test.tsx) | Names and prices only: no photos, categories, stock counts, tax or delivery fee. Up to 100 dishes |
+| Accounts · Checkout that survives lost answers and a reload | Done, not released | [checkout.ts](frontend/src/account/checkout.ts), [orders.js](backend/api/orders.js) | [dashboard](frontend/tests/account.test.tsx), [storage](frontend/tests/checkout.test.ts), [menu](backend/tests/menu.test.js) | Remembered for one day, in one browser. Another device starts a new order |
+| Accounts · Search for a rider again, and cancel buttons | Done. On the hosted backend, no page yet | [dispatch.js](backend/api/dispatch.js) | [search](backend/tests/search.test.js), [dashboard](frontend/tests/account.test.tsx) | Three repeats for each order. A repeat is counted on the order but is not an event in its history |
+| Accounts · Riders go offline by choice, and see the exact address only while they have the order | Done. Older version on the hosted backend, no page yet | [actors.js](backend/api/actors.js), [dispatch.js](backend/api/dispatch.js) | [rider](backend/tests/rider.test.js), [dashboard](frontend/tests/account.test.tsx) | Distances are straight lines. No decline button, so an unwanted offer has to expire |
 
 ### Dispatch race tests
 
@@ -97,6 +98,9 @@ Each test starts the real server on a temporary SQLite database. `npm test` runs
 | [pressure](backend/tests/pressure.test.js) | a delivery racing new readiness and a reconnect never overbook the released slot | One free slot gets one offer |
 | [release](backend/tests/release.test.js) | cancel and accept serialize, releasing capacity for independent work | The order ends cancelled and the slot is free again |
 | [history](backend/tests/history.test.js) | concurrent requests and three workers record one complete, durable Paneer Thali timeline | Eight identical creates return one order. Then six copies of each later step at once, including accept, and one of each succeeds |
+| [rider](backend/tests/rider.test.js) | a pickup that loses against going offline fails, also when the same rider has the order again | The switch commits while a checked pickup waits. The pickup fails |
+| [rider](backend/tests/rider.test.js) | riders who switch on and off while they accept and pick up never share or lose an order | Two riders and three workers. Every order is carried, delivered or back in the queue |
+| [menu](backend/tests/menu.test.js) | a dish that changes between the menu read and the insertion is never sold as it was | The menu change commits while the checkout waits. No order exists afterwards |
 
 ## Run on your laptop
 
@@ -156,10 +160,11 @@ cd frontend && npm ci && npm run dev           # 3. then open http://127.0.0.1:5
 - Logging in sets one HttpOnly, SameSite=Strict cookie for seven days. Page scripts cannot read it, and the database keeps only its hash. Logging out deletes the login on the server and closes its live streams.
 - After that the cookie does the same job as a bearer token: the server turns it into a role and an ID, and every API rule applies as before. Tokens keep working for API clients.
 - Ordering needs `TEST_PAYMENTS_ENABLED=true`, because the only payment is a test payment that moves no money. Setup writes it into a new `.env`. Add the line yourself to an older one. It does not open the evaluation API, and `EVAL_ENABLED` does not open the checkout. An order that was cancelled before it was paid can no longer be paid this way.
-- A new restaurant has no dishes. It adds the first ones under "Add your first dish". The browser sends dishes and quantities, and the server works out the price. If a price changed in the meantime, the order is refused and the page shows the new total.
-- If the answer to an order gets lost, the page says so. Pressing Order again repeats the same request, so the food is not ordered twice, even after an order from another restaurant in between. Reloading the page forgets this, but the order list then shows whether the order arrived.
-- A rider who switches off "Go online", or logs out, gets no more offers at once. An open offer and an order that is not picked up yet go to another rider. Food already picked up stays with the rider, and the customer still sees it move. Closing the page is not the same: then the rider is offline after 60 silent seconds, as for API riders.
-- An offer shows a rider the restaurant, both distances and the delivery area to about a kilometre. The exact destination appears once the order is theirs, and disappears if they lose it.
+- A new restaurant has no dishes. It adds the first ones under "Add your first dish". The browser sends dishes and quantities, and the server works out the price. If a price changed or a dish sold out in the meantime, even while the order was being written, the order is refused and the page shows the new menu.
+- If the answer to an order gets lost, the page says so. Ordering the same dishes again repeats the same request, so the food is not ordered twice, even after an order from another restaurant in between. The browser remembers an unfinished order for a day, also after a reload or a logout, and separately for each account. It stores dish IDs, quantities and the total, but no name, address or login. If the browser allows no storage, the page says that this works only until a reload.
+- If the earlier try had already arrived and costs something else, or was paid or cancelled, the page says so and pays nothing. If only the answer to the payment got lost, the order stays in the list, with a Pay button if it is still unpaid.
+- A rider who switches off "Go online", or logs out, gets no more offers at once. An open offer and an order that is not picked up yet go back to dispatch in the same step, so the rider can no longer accept or pick them up, not even after coming back online. Food already picked up stays with the rider, and the customer still sees it move. Closing the page is not the same: then the rider is offline after 60 silent seconds, as for API riders.
+- An offer shows a rider the restaurant, both distances and the delivery area to about a kilometre. The exact destination appears once the order is theirs. After delivery or cancellation, or if they lose the order, the server no longer sends it. If the answer to a delivery gets lost, the page hides that address too, until the server says that the order is still on its way. It does not call the order delivered before the server does.
 - People with a login and evaluation actors never meet. An order, an offer, a list or a support answer never crosses from one side to the other, and a bearer token cannot act for a person with a login.
 - When no rider was free for five minutes, everyone on the order sees "No rider found". The restaurant or an admin can then start a new search, three times at most, or cancel.
 - Logins are limited to ten a minute for one email. A browser that has logged in to that email before has its own count, so a stranger who keeps guessing cannot lock the owner out of it. A browser the owner has never used is still blocked while the guessing goes on.
@@ -242,7 +247,7 @@ The website uses a few more endpoints, which need a login cookie. The API docs d
 | POST | /api/orders/{id}/search | Restaurant or admin searches for a rider again, after `search_ended` turns true |
 | POST | /api/riders/{id}/availability | Rider goes online or offline with `{"available":false}` |
 
-A customer with a login sends `{"restaurant_id":"...","items":[{"menu_item_id":"...","quantity":2}],"total":360}` to POST /api/orders. A line with a price is refused. `total` is optional. If it differs from the server's own, the answer is 409 PRICE_CHANGED.
+A customer with a login sends `{"restaurant_id":"...","items":[{"menu_item_id":"...","quantity":2}],"total":360}` to POST /api/orders. A line with a price is refused. `total` is optional. If it differs from the server's own, the answer is 409 PRICE_CHANGED. A dish that is sold out answers 409 ITEM_UNAVAILABLE. In both cases no order exists. Repeating a request that did create an order returns that order at its first price, whatever the menu says now.
 
 Start with POST /api/eval/actors and then POST /api/orders. Example bodies in that order follow.
 
@@ -276,7 +281,7 @@ curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" "http://127.0.0.1:3000/api/or
 
 A customer creates PLACED with an idempotency key scoped to that customer. A matching receipt sets paid. The restaurant advances PLACED → ACCEPTED → READY. A rider accepts an offer while status stays READY, then advances PICKED_UP → DELIVERED. Cancellation before pickup follows the role rules above. Only authorized participants can read the order. Customer tracking and support additionally check ownership. Admin access uses a separately issued token.
 
-SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending offer per order reserves a slot. A partial unique index on ACCEPTED offers enforces one winner. At 30 seconds an offer stops being acceptable even if the expiry worker runs later. Pending offers for offline riders are withdrawn. Offline assignment recovery before pickup cancels the exact old winner and requeues atomically. The former rider loses pickup rights. After pickup the rider retains the food and stale location becomes an operations alert.
+SQLite BEGIN IMMEDIATE serializes competing dispatch batches. A unique pending offer per order reserves a slot. A partial unique index on ACCEPTED offers enforces one winner. At 30 seconds an offer stops being acceptable even if the expiry worker runs later. Pending offers for offline riders are withdrawn. Offline assignment recovery before pickup cancels the exact old winner and requeues atomically. The former rider loses pickup rights. A rider with a login who goes offline or logs out gives up offers and assignments in that same transaction. After pickup the rider retains the food and stale location becomes an operations alert.
 
 The queue stops looking for a rider after DISPATCH_GIVE_UP_SECONDS, so old undeliverable orders cannot take the slots of new riders. The age counts from the last assignment revocation, otherwise from readiness. An unexpired offer is never interrupted. The order stays READY with no due time, and support says that no rider was found and the order needs manual help. The queue does not pick it up again by itself. The restaurant or an admin can cancel it, and it stays in the admin delays view until then. On orders between people with a login they can also start another full search, three times at most. The age then counts from that moment. One guarded update restarts it, so two clicks at once start one search.
 
@@ -324,7 +329,7 @@ FROM order_events WHERE order_id = ? ORDER BY occurred_ms, id;
 | stage, stage_age_seconds | Current operational step and time since it began, including time since closure for a closed order |
 | order_age_seconds | Time since order creation |
 | food_ready_seconds | Time from food readiness until pickup, cancellation or now, including all assignment attempts |
-| assignment_wait_seconds | Current unassigned READY wait since FOOD_READY or the last RIDER_ASSIGNMENT_REVOKED. Pending offer expiry or withdrawal never resets it, and neither does a repeated search |
+| assignment_wait_seconds | Current unassigned READY wait since FOOD_READY, the last RIDER_ASSIGNMENT_REVOKED or the last repeated search, whichever came last. Pending offer expiry or withdrawal never resets it |
 | last_ping_age_seconds | Age of the active assigned rider's latest recorded location |
 | expired_offers | Count of offers the worker marked EXPIRED for this order |
 | is_delayed, delay_category, threshold_seconds | Current operational assessment and its threshold. UNKNOWN has a null assessment. CLOSED has no active delay |
@@ -370,11 +375,32 @@ The first command includes tests, the idle queue, geo, SSE, lock, capacity-relea
 
 ### Measured local results
 
-The backend suite now passes 169/169 tests, 17 of them for the live demo and 46 for accounts, menus, separation, repeated searches and riders. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
+The backend suite now passes 187/187 tests, 17 of them for the live demo and 64 for accounts, menus, separation, repeated searches and riders. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
 
 READY-to-offer p50/p95/p99 was 1/7/7 ms. READY-to-accept p95 was 802 ms including the simulated rider polling cycle. Capacity release to offer p95 was 4 ms in a separate one-rider test. The surge fixture used two riders inside 5 km and one additional rider beyond 5 km, pairing six orders into three compatible pickups. Strict nearest-rider preference still applies.
 
 Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS rose from 103 to 154 MiB, and the five-rider capacity burst still took 5.841 seconds at p95 to issue an offer. See [measurements and limits](docs/PERFORMANCE.md) for the actual workloads and sample sizes. Verify the public proxy, persistent storage, resource limits and provider behavior after an authorized deployment.
+
+## What runs where
+
+State on 2 January 2027. The three versions differ, so a feature in this repository is not always a feature of the hosted service.
+
+| Part | Version | What it has |
+| --- | --- | --- |
+| Hosted backend on Railway | `main` at c1e5302, deployed on 2 January 2027 | The published API, plus accounts, menus, repeated searches and the offline switch. The account features were tested locally, not on the hosted service. It still has the problems that the next table lists |
+| Hosted dashboard on Vercel | `main` at 37032ff, built on 26 December 2026 | Browser simulation and Live order. No login, and no live demo. The build of c1e5302 failed, because the Vercel project still looks for the folder `dashboard`, which is now `frontend` |
+| Branch `fix/dispatch-checkout-privacy` | Not merged, not deployed | Everything in this README, with the fixes below |
+
+Fixed on the branch only:
+
+| Problem in c1e5302 | After the fix |
+| --- | --- |
+| A rider who had gone offline or logged out could still pick up for a moment | Offers and orders not picked up yet go back in the same transaction |
+| A price or a sold-out dish could change while an order was being written | The order is refused, and nothing is stored |
+| After a repeated search the delay report still counted the old wait | The wait starts again. The age of the food does not |
+| After a lost answer and a reload, the same cart became a second order | The browser remembers the first try, and the server returns that order |
+| A rider kept the exact address after delivery | The server sends it only while the rider has the order |
+| A lost answer to a delivery left the address on the rider's screen | The page hides it until the server answers |
 
 ## Deployment notes
 
@@ -407,4 +433,6 @@ Built with AI assistants. This log uses the Git history, the local handover note
 | 30 Dec 2026 | Claude Code | Added sign-up and login for four roles, and the local live demo. Sorted the code into frontend, backend, ai and database folders | 131 of 131 backend and 161 of 161 dashboard tests passed. Full orders were also run in Chromium on desktop and phone sizes, on the production build |
 | 1 Jan 2027 | Claude Code | Kept evaluation actors apart from people with a login, moved prices to the server, made a failed rider search visible and repeatable, stopped strangers locking people out of their login, gave test payments their own setting, fixed a randomly failing demo test and added the dashboard to CI | Each fix began with a failing test. Then 156 of 156 backend and 176 of 176 dashboard tests passed. The same 58 requests were sent to this version and to main, and all had the same status and error code. Four people also took an order to delivery in Chromium |
 | 1 Jan 2027 | Claude Code | After an independent review: stopped test payments on cancelled orders, let riders go offline by choice and see the trip, made checkout retries safe across restaurants, and limited the demo's cleanup to its own files | Each fix began with a failing test, and guards were broken on purpose to check that a test notices. Then 169 of 169 backend and 187 of 187 dashboard tests passed. A database written by main, with an order in every state, was upgraded and each open order delivered |
+| 2 Jan 2027 | Claude Code | After a second review: going offline hands back open work in the same transaction, a menu change during checkout refuses the order, a repeated search starts its own wait, checkouts survive a reload, and riders lose the exact address after delivery | Each problem was first shown by failing tests. 47 guards were then broken one at a time, and the tests that missed four of them were strengthened. Then 187 of 187 backend and 224 of 224 dashboard tests passed |
+| 2 Jan 2027 | Claude Code | After the fixes were reviewed again: a lost answer to a delivery, to going offline or to logging out now also removes the address from the rider's page | Reproduced in Chromium first. 9 of the 11 new tests failed before the fix, the other two check that an address is kept when nothing changed. Then 187 of 187 backend and 235 of 235 dashboard tests passed |
 | Date not recorded | ChatGPT | Helped write prompts and read the review reports | No separate check is recorded |
