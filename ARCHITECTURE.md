@@ -55,7 +55,7 @@ flowchart LR
 - **Unique indexes are the safety net.** Even a code bug cannot give an order two accepted offers.
 - **Capacity.** Active orders and open offers both use a slot when a new offer is made.
 - **Silent riders.** After 60 seconds without a ping, a rider loses open offers and orders not yet picked up. Those orders return to the queue.
-- **Riders who switch off.** A rider with a login can also go offline by choice, which sets `available` to 0. Every check above then treats them like a silent rider, but at once. A late ping cannot undo it, because pings never write this column.
+- **Riders who switch off.** A rider with a login can also go offline by choice, which sets `available` to 0. The same transaction cancels their open offers and takes back orders they have not picked up, so those are due for dispatch at once. If a pickup commits first, the food stays with the rider. If going offline commits first, the pickup fails, and it still fails after they come back online. A late ping cannot undo it, because pings never write this column. Logging out does the same and deletes the session in that transaction.
 
 See [dispatch.js](backend/api/dispatch.js) and the [race tests](README.md#dispatch-race-tests).
 
@@ -80,9 +80,11 @@ Anyone can sign up as a customer. Only an admin adds restaurants and riders, and
 
 **Two sides.** Anyone can create evaluation actors while `EVAL_ENABLED=true`, so they must not reach real people. `account` is 1 for a person with a login and 0 for an evaluation actor, and an order copies it from its customer. Creating, offering, accepting, reading and support all compare it. A token whose ID belongs to a person with a login is refused.
 
-**Prices.** An evaluation order states its own price, as the published API says. A person with a login sends dish IDs and quantities, and the server adds up its own menu. The total on the customer's screen travels along only to be compared.
+**Prices.** An evaluation order states its own price, as the published API says. A person with a login sends dish IDs and quantities, and the server adds up its own menu. The total on the customer's screen travels along only to be compared. The `INSERT` itself checks once more that every dish is still on sale at the price just used. A menu change that commits in between therefore refuses the order, and no order is ever stored at an old price.
 
-**What a rider may see.** `delivery_location` is sent only to the customer, the restaurant, an admin and the rider who has the order. An offer carries the restaurant, and the destination rounded to 0.01 degrees, about a kilometre. The delivery distance is measured to that rounded point, so it gives nothing more away.
+**Lost answers.** The browser stores the idempotency key, the cart and the total before it sends an order, and forgets them once the payment is confirmed. The same cart then repeats the same request, also after a reload, and the server answers with the order it already has. The server looks for that order before it looks at prices, so PRICE_CHANGED always means that there is none. The record is kept per account for a day and gives no access to anything.
+
+**What a rider may see.** `delivery_location` is sent only to the customer, the restaurant, an admin and the rider who has the order. After delivery or cancellation the rider gets null instead, and so does a page that is still open. The page also drops the address by itself when the answer to a delivery, to going offline or to logging out is lost, because the change may have been saved. Only a list that it asked for afterwards brings the address back. Evaluation riders keep the field, because the published API has it. An offer carries the restaurant, and the destination rounded to 0.01 degrees, about a kilometre. The delivery distance is measured to that rounded point, so it gives nothing more away.
 
 **Payments.** A signed webhook is real money, so it is recorded even after a cancellation. A test payment is not, so its single UPDATE accepts only a PLACED order.
 

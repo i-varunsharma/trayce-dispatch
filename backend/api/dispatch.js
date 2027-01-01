@@ -55,6 +55,25 @@ async function recoverOffline(db,limit) {
   return stale.map(row=>row.id);
 }
 
+/** A rider with a login stops working, by the switch or by logging out. One transaction turns the switch off,
+ *  withdraws their open offers and queues every order they have not picked up yet. Nothing is left for a pickup
+ *  that is still on its way, or for a quick return. A pickup that committed first keeps the food with the rider.
+ *  `also` joins the same transaction. Returns the orders that changed. */
+export async function goOffline(db,rider,...also) {
+  const [,asked,,assigned]=await db.batch([
+    sql(db,"UPDATE actors SET available=0 WHERE id=? AND role='rider' AND account=1",rider),
+    sql(db,`UPDATE orders SET due_ms=${NOW},updated_ms=${NOW} WHERE status='READY' AND rider_id IS NULL
+      AND id IN (SELECT order_id FROM offers WHERE rider_id=? AND state='PENDING' AND expires_ms>${NOW}) RETURNING id`,rider),
+    // Offers first, so that the order is free for its next winner. One that has expired stays for the worker.
+    sql(db,`UPDATE offers SET state='CANCELLED' WHERE (rider_id=? AND state='PENDING' AND expires_ms>${NOW})
+      OR id IN (SELECT accepted_offer FROM orders WHERE rider_id=? AND status='READY')`,rider,rider),
+    sql(db,`UPDATE orders SET rider_id=NULL,accepted_offer=NULL,due_ms=${NOW},updated_ms=${NOW}
+      WHERE rider_id=? AND status='READY' RETURNING id`,rider),
+    ...also
+  ]);
+  return [...asked.results,...assigned.results].map(o=>o.id);
+}
+
 // Only queued jobs without reservations can run early. Reading the durable
 // deadline lets the write reject stale hints after another worker wins.
 const freeJob=`NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id
@@ -62,7 +81,8 @@ const freeJob=`NOT EXISTS(SELECT 1 FROM offers p WHERE p.order_id=o.id
 
 // The current search began when the last assignment was revoked, otherwise when
 // the food became ready. An expired or withdrawn offer never restarts it.
-// searchAgain() does, and only on orders between people with a login.
+// searchAgain() does, and only on orders between people with a login. delays.js
+// shows people the same clock.
 const searchAge=`${NOW}-max(coalesce((SELECT e.occurred_ms FROM order_events e
   WHERE e.order_id=o.id AND e.event_type='RIDER_ASSIGNMENT_REVOKED'
   ORDER BY e.id DESC LIMIT 1),o.ready_ms),coalesce(o.search_started_ms,0))`;

@@ -116,11 +116,11 @@ export function liveMapModel(order: OrderDetail): MapModel {
       ? [{ id: located.id, location: located.location, seenMs: located.seenMs, online: located.online ?? false, slots: null }]
       : [],
     shops: [],
-    drops: [{ id: order.id, name: 'Drop-off', location: customer.location, shopId: null }],
+    drops: customer.location ? [{ id: order.id, name: 'Drop-off', location: customer.location, shopId: null }] : [],
     // Before pickup the rider is heading to a restaurant whose position is unknown,
     // so a line to the customer would be wrong.
     legs:
-      located && order.status === 'PICKED_UP'
+      located && customer.location && order.status === 'PICKED_UP'
         ? [{ orderId: order.id, riderId: located.id, from: located.location, to: customer.location, kind: 'drop' }]
         : [],
   };

@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {AREA,browser,person,team} from './helpers.js';
 import {until} from '../scripts/client.js';
 import {drain} from '../api/dispatch.js';
+import {setAvailable} from '../api/actors.js';
+import {changeStatus} from '../api/orders.js';
 import {NOW,sql} from '../api/common.js';
 import {audit} from '../scripts/audit.js';
 
@@ -232,4 +234,290 @@ test('the exact destination opens with the assignment and closes with its loss',
   await drain({DB:c.db});
   assert.deepEqual(await see(ravi),[403,undefined]);
   assert.equal((await set(ravi,id,'PICKED_UP')).status,403);
+});
+
+// ---- Going offline while holding work. No worker runs here, so nothing below may depend on one. ----
+
+const count=(c,id,type)=>sql(c.db,'SELECT count(*) AS n FROM order_events WHERE order_id=? AND event_type=?',id,type).first().n;
+/** Nobody shared an order or went over capacity, and the history tells the same story as the orders. */
+function clean(c) {
+  const {duplicates,capacity_violations,invalid,mismatches}=audit(c.db);
+  assert.deepEqual([duplicates,capacity_violations,invalid,mismatches],[0,0,0,0]);
+}
+/** The same database, but something else commits just before the first write of this one. */
+function interrupted(db,action) {
+  let ran=false;
+  const first=async()=>{ if(!ran) { ran=true; await action(); } };
+  return {...db,batch:async statements=>{ await first(); return db.batch(statements); }};
+}
+
+test('going offline hands back everything except picked up food, in one step and only once',async t=>{
+  const {c,ravi,ping,available,offers,accept,set,row,ready,dispatch,take}=await crew(t);
+  sql(c.db,'UPDATE actors SET capacity=4 WHERE id=?',ravi.id).all();
+  await ping(ravi);
+  const carried=await ready();
+  await take(ravi,carried);
+  await set(ravi,carried,'PICKED_UP');
+  const assigned=[];
+  for(let i=0;i<2;i++) { assigned.push(await ready()); await take(ravi,assigned[i]); }
+  const asked=await ready();
+  await dispatch();
+  const [offer]=await offers(ravi);
+  assert.equal(offer.order_id,asked);
+
+  assert.equal((await available(ravi,false)).status,200);
+  for(const id of [...assigned,asked]) {
+    assert.deepEqual([row(id).status,row(id).rider_id,row(id).due_ms>0],['READY',null,true]);
+    // Too late to pick it up, although nobody else has it yet.
+    assert.deepEqual(code(await set(ravi,id,'PICKED_UP')),[403,'FORBIDDEN']);
+  }
+  assert.deepEqual(code(await accept(ravi,offer)),[409,'OFFER_CONFLICT']);
+  assert.deepEqual({...row(carried)},{status:'PICKED_UP',rider_id:ravi.id,due_ms:null});
+  // Saying it again, and the worker's own check, find nothing more to hand back.
+  const due=assigned.map(id=>row(id).due_ms);
+  await available(ravi,false);
+  await drain({DB:c.db});
+  await drain({DB:c.db});
+  for(const id of assigned) assert.equal(count(c,id,'RIDER_ASSIGNMENT_REVOKED'),1);
+  assert.equal(count(c,asked,'OFFER_CANCELLED'),1);
+  assert.equal(count(c,carried,'RIDER_ASSIGNMENT_REVOKED'),0);
+  assert.ok(assigned.every((id,i)=>row(id).due_ms>=due[i]));
+  assert.equal((await set(ravi,carried,'DELIVERED')).status,200);
+  clean(c);
+});
+
+test('offline and straight back online does not bring old offers or orders back',async t=>{
+  const {c,ravi,ping,available,offers,accept,set,row,ready,dispatch,take}=await crew(t);
+  await ping(ravi);
+  const taken=await ready();
+  await take(ravi,taken);
+  const asked=await ready();
+  await dispatch();
+  const [offer]=await offers(ravi);
+  await available(ravi,false);
+  // On its way before the switch, and too late to undo it.
+  assert.equal((await ping(ravi)).body.online,false);
+  await available(ravi,true);
+  await ping(ravi);
+  assert.deepEqual(await offers(ravi),[]);
+  assert.deepEqual(code(await accept(ravi,offer)),[409,'OFFER_CONFLICT']);
+  assert.deepEqual(code(await set(ravi,taken,'PICKED_UP')),[403,'FORBIDDEN']);
+  assert.deepEqual([taken,asked].map(id=>row(id).rider_id),[null,null]);
+  // The rider is free again, so both may come back, but only as new offers.
+  await dispatch();
+  const fresh=await offers(ravi);
+  assert.deepEqual(fresh.map(o=>o.order_id).sort(),[taken,asked].sort());
+  assert.ok(fresh.every(o=>o.offer_id!==offer.offer_id));
+  for(const each of fresh) assert.equal((await accept(ravi,each)).status,200);
+  assert.equal((await set(ravi,taken,'PICKED_UP')).status,200);
+  clean(c);
+});
+
+test('a pickup that loses against going offline fails, also when the same rider has the order again',async t=>{
+  for(const returns of [false,true]) {
+    const {c,ravi,ping,available,offers,accept,set,row,ready,dispatch,take}=await crew(t);
+    await ping(ravi);
+    const id=await ready();
+    await take(ravi,id);
+    // The pickup has passed its checks and waits for the write lock.
+    const db=interrupted(c.db,async()=>{
+      await available(ravi,false);
+      if(!returns) return;
+      await available(ravi,true);
+      await dispatch();
+      await accept(ravi,(await offers(ravi))[0]);
+    });
+    await assert.rejects(changeStatus(db,{role:'rider',sub:ravi.id,account:true},id,{status:'PICKED_UP'}),
+      {status:409,code:'STATE_CONFLICT'});
+    assert.deepEqual([row(id).status,row(id).rider_id],['READY',returns?ravi.id:null]);
+    if(returns) assert.equal((await set(ravi,id,'PICKED_UP')).status,200);
+    clean(c);
+  }
+});
+
+test('a pickup that wins against going offline keeps the food with the rider',async t=>{
+  const {c,ravi,ping,set,row,ready,take}=await crew(t);
+  await ping(ravi);
+  const id=await ready();
+  await take(ravi,id);
+  const db=interrupted(c.db,async()=>{ assert.equal((await set(ravi,id,'PICKED_UP')).status,200); });
+  await setAvailable(db,{role:'rider',sub:ravi.id,account:true},{available:false});
+  assert.deepEqual({...row(id)},{status:'PICKED_UP',rider_id:ravi.id,due_ms:null});
+  await drain({DB:c.db});
+  assert.equal(row(id).status,'PICKED_UP');
+  assert.equal(count(c,id,'RIDER_ASSIGNMENT_REVOKED'),0);
+  assert.equal((await set(ravi,id,'DELIVERED')).status,200);
+  clean(c);
+});
+
+test('logging out in one browser takes the order from the other one, and only from riders with a login',async t=>{
+  const {c,ravi,ping,offers,accept,set,row,ready,dispatch,take}=await crew(t);
+  const phone=browser(c);
+  await phone.logIn('ravi@x.test');
+  phone.id=ravi.id;
+  await ping(ravi);
+  const taken=await ready();
+  await take(ravi,taken);
+  const asked=await ready();
+  await dispatch();
+  const [offer]=await offers(phone);
+  const {cookie}=ravi;
+  assert.equal((await ravi.logOut()).status,200);
+  assert.equal((await ravi.json('GET','auth/me',undefined,{cookie})).status,401);
+  assert.deepEqual(code(await set(phone,taken,'PICKED_UP')),[403,'FORBIDDEN']);
+  assert.deepEqual(code(await accept(phone,offer)),[409,'OFFER_CONFLICT']);
+  for(const id of [taken,asked]) assert.deepEqual([row(id).rider_id,row(id).due_ms>0],[null,true]);
+
+  // For evaluation riders this route ends nothing, as published.
+  const {riders:[rider],restaurants:[store],customers:[buyer]}=await c.actors(1,1,1,2,AREA);
+  const theirs=await c.ready(buyer,store);
+  await dispatch();
+  await c.accept(rider,(await c.offers(rider))[0]);
+  await c.request('auth/logout',rider,{});
+  assert.equal(row(theirs.id).rider_id,rider.id);
+  assert.equal((await c.set(theirs.id,rider,'PICKED_UP')).status,'PICKED_UP');
+  clean(c);
+});
+
+test('if an order cannot be handed back, the rider does not go offline either',async t=>{
+  const {c,ravi,ping,work,row,ready,take}=await crew(t);
+  await ping(ravi);
+  const id=await ready();
+  await take(ravi,id);
+  c.db.prepare(`CREATE TEMP TRIGGER fail_requeue BEFORE UPDATE ON orders
+    WHEN NEW.rider_id IS NULL BEGIN SELECT RAISE(ABORT,'requeue failed'); END`).all();
+  await assert.rejects(async()=>setAvailable(c.db,{role:'rider',sub:ravi.id,account:true},{available:false}),/requeue failed/);
+  assert.deepEqual([row(id).rider_id,(await work(ravi)).online],[ravi.id,true]);
+});
+
+test('the customer sees the rider leave at once, and a running worker finds the next one',async t=>{
+  for(const workers of ['0','1']) {
+    const {c,asha,ravi,meena,ping,available,offers,accept,ready,take}=await crew(t,{QUEUE_WORKERS:workers});
+    await ping(ravi);
+    const id=await ready();
+    if(workers==='0') await take(ravi,id);
+    else await accept(ravi,(await until(async()=>{ const list=await offers(ravi); return list.length && list; }))[0]);
+    const r=await asha.send('GET',`orders/${id}/track`,undefined,{},AbortSignal.timeout(10000));
+    const riders=[];
+    let started;
+    for await(const chunk of r.body) {
+      for(const [,data] of Buffer.from(chunk).toString().matchAll(/^data: (.+)$/gm)) riders.push(JSON.parse(data).rider_id);
+      if(!started) { started=performance.now(); await ping(meena,away(.01)); await available(ravi,false); }
+      if(riders.at(-1)===null) break;
+    }
+    // The stream also checks by itself every five seconds. This must not be that.
+    assert.ok(performance.now()-started<3000);
+    assert.deepEqual(riders,[ravi.id,null]);
+    if(workers==='1') assert.equal((await until(async()=>{ const list=await offers(meena); return list.length && list; },3000))[0].order_id,id);
+    clean(c);
+  }
+});
+
+test('riders who switch on and off while they accept and pick up never share or lose an order',async t=>{
+  const {c,ravi,meena,ping,available,offers,accept,set,row,ready}=await crew(t,{QUEUE_WORKERS:'3'});
+  await Promise.all([ping(ravi),ping(meena,away(.001))]);
+  const ids=[];
+  for(let i=0;i<6;i++) ids.push(await ready());
+  const work=async b=>{
+    for(let i=0;i<12;i++) {
+      const open=await offers(b);
+      await Promise.all([...open.map(o=>accept(b,o)),...ids.map(id=>set(b,id,i%3?'PICKED_UP':'DELIVERED')),
+        ...(i%2?[available(b,false),available(b,true)]:[])]);
+    }
+  };
+  await Promise.all([work(ravi),work(meena)]);
+  await Promise.all([available(ravi,false),available(meena,false)]);
+  for(const id of ids) {
+    const {status,rider_id,due_ms}=row(id);
+    // Either somebody carries or delivered it, or it waits in the queue.
+    assert.ok(status==='READY'?rider_id===null && due_ms>0:rider_id!==null && due_ms===null,status);
+  }
+  clean(c);
+});
+
+// ---- The exact destination belongs to the delivery, not to the rider. ----
+
+test('a rider has the exact destination from accepting until delivery, in every answer',async t=>{
+  const {c,admin,shop,asha,ravi,meena,ping,available,offers,accept,set,ready,dispatch}=await crew(t);
+  const EXACT=/28\.4773|77\.0812/;
+  /** Every answer about this order that the rider can get, and what the others still see. */
+  async function look(b,id,expected) {
+    // An open stream and support share what the customer sees, so neither is for riders.
+    assert.equal((await b.send('GET',`orders/${id}/track`)).status,403);
+    assert.equal((await b.json('POST','support/ask',{order_id:id,question:'where is my order'})).status,403);
+    const one=await b.json('GET','orders/'+id),{orders}=(await b.json('GET','orders')).body;
+    const listed=orders.find(o=>o.id===id);
+    if(expected==='nothing') return assert.deepEqual([one.status,listed],[403,undefined]);
+    for(const order of [one.body,listed]) hidden(order,expected==='hidden');
+    for(const who of [asha,shop,admin]) {
+      assert.deepEqual((await who.json('GET','orders/'+id)).body.delivery_location,HOME);
+      assert.deepEqual((await who.json('GET','orders')).body.orders.find(o=>o.id===id).delivery_location,HOME);
+    }
+  }
+  function hidden(order,yes) {
+    // The field stays, so that a client can tell "not for you" from a broken answer.
+    assert.deepEqual(order.delivery_location,yes?null:HOME,order.status);
+    if(yes) assert.doesNotMatch(JSON.stringify(order),EXACT);
+  }
+  const take=async(b,id)=>{
+    await dispatch();
+    const open=(await offers(b)).find(o=>o.order_id===id);
+    assert.doesNotMatch(JSON.stringify(open),EXACT);
+    const {status,body}=await accept(b,open);
+    assert.equal(status,200);
+    hidden(body,false);
+  };
+  const step=async(who,id,status)=>{ const r=await set(who,id,status); assert.equal(r.status,200); return r.body; };
+
+  await ping(ravi);
+  const delivered=await ready();
+  await look(ravi,delivered,'nothing');
+  await take(ravi,delivered);
+  await look(ravi,delivered,'exact');
+  hidden(await step(ravi,delivered,'PICKED_UP'),false);
+  await look(ravi,delivered,'exact');
+  hidden(await step(ravi,delivered,'DELIVERED'),true);
+  await look(ravi,delivered,'hidden');
+  // A second click is refused and tells nothing either.
+  assert.doesNotMatch(JSON.stringify((await set(ravi,delivered,'DELIVERED')).body),EXACT);
+
+  // The restaurant cancels while the rider is on the way to it. The order stays in the rider's list.
+  const cancelled=await ready();
+  await take(ravi,cancelled);
+  assert.deepEqual((await step(shop,cancelled,'CANCELLED')).delivery_location,HOME);
+  await look(ravi,cancelled,'hidden');
+
+  // An admin who delivers it in the rider's name keeps the full answer. The rider does not.
+  const helped=await ready();
+  await take(ravi,helped);
+  await step(ravi,helped,'PICKED_UP');
+  hidden(await step(admin,helped,'DELIVERED'),false);
+  await look(ravi,helped,'hidden');
+
+  // Passed on to the next rider.
+  const passed=await ready();
+  await take(ravi,passed);
+  await available(ravi,false);
+  await look(ravi,passed,'nothing');
+  await ping(meena,away(.001));
+  await take(meena,passed);
+  await look(ravi,passed,'nothing');
+  await look(meena,passed,'exact');
+  clean(c);
+});
+
+test('evaluation riders keep the published order fields after delivery and cancellation',async t=>{
+  const {c,ping,ravi}=await crew(t);
+  await ping(ravi);
+  const {riders:[rider],restaurants:[store],customers:[buyer]}=await c.actors(1,1,1,2,AREA);
+  for(const last of ['DELIVERED','CANCELLED']) {
+    const {id,delivery_location}=await c.ready(buyer,store);
+    await drain({DB:c.db});
+    await c.accept(rider,(await c.offers(rider))[0]);
+    if(last==='DELIVERED') {
+      await c.set(id,rider,'PICKED_UP');
+      assert.deepEqual((await c.set(id,rider,'DELIVERED')).delivery_location,delivery_location);
+    } else await c.set(id,store,'CANCELLED');
+    assert.deepEqual((await c.request('orders/'+id,rider)).delivery_location,delivery_location);
+  }
 });

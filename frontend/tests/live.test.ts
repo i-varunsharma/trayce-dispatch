@@ -23,6 +23,14 @@ describe('response validation', () => {
   ])('rejects %s', (_name, value) => {
     expect(() => parseOrder(value)).toThrow(InvalidResponseError);
   });
+  // Only the server hides it. A page that guessed would treat a broken answer as an order without an address.
+  it('accepts a hidden destination only when the server says so', () => {
+    expect(parseOrder(order({ delivery_location: null })).delivery_location).toBeNull();
+    const without: Record<string, unknown> = { ...order() };
+    delete without['delivery_location'];
+    for (const broken of [without, { ...order(), delivery_location: {} }, { ...order(), delivery_location: { lat: null, lng: null } }])
+      expect(() => parseOrder(broken)).toThrow(InvalidResponseError);
+  });
   it('accepts the item aliases the backend stores verbatim', () => {
     const { items } = parseOrder({ ...order(), items: [{ sku: 'A1', qty: 2, unit_price: 40 }, { name: 'Tea' }] });
     expect(items).toEqual([

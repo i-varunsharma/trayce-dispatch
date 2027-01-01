@@ -1,5 +1,6 @@
 import {check, coords, int, uid, valid, xyz, one, sql, NOW} from './common.js';
 import {accountOnly,issue} from './auth.js';
+import {goOffline} from './dispatch.js';
 
 export async function provision(env,body) {
   const origin=coords(body.near);
@@ -45,12 +46,12 @@ export async function ping(db,id,body,onCapacity) {
   if(a.reconnected) onCapacity?.();
   return {id,online:!!a.available,...p,seen_ms:a.seen_ms};
 }
-/** The rider's own switch. Dispatch then withdraws an open offer and passes on an order that is not picked up
- *  yet, as it does after 60 silent seconds. Food already picked up stays with the rider. */
+/** The rider's own switch. Off also hands back their offers and the orders they have not picked up, as `released`. */
 export async function setAvailable(db,a,body) {
   accountOnly(a);
   const {available}=body;
   valid(typeof available==='boolean','available must be true or false');
-  await one(db,"UPDATE actors SET available=? WHERE id=? AND role='rider' RETURNING id",+available,a.sub);
-  return {id:a.sub,available};
+  if(!available) return {available,released:await goOffline(db,a.sub)};
+  await one(db,"UPDATE actors SET available=1 WHERE id=? AND role='rider' RETURNING id",a.sub);
+  return {available,released:[]};
 }

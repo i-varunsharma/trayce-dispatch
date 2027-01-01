@@ -16,7 +16,7 @@ export interface OrderDetail {
   createdMs: number;
   updatedMs: number;
   restaurant: { id: string; name: string | null; location: LatLng | null };
-  customer: { id: string; location: LatLng };
+  customer: { id: string; location: LatLng | null };
   rider: RiderDetail | null;
   /** Nobody is looking for a rider any more. */
   searchEnded: boolean;

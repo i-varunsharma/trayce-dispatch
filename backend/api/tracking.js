@@ -24,12 +24,13 @@ export async function orderList(db,a) {
   const found=await rows(db,`SELECT ${columns}${admin?', '+delayColumns:''} FROM ${joined}
     WHERE o.id IN (SELECT n.id FROM orders n ${mine} ${sort('n')} LIMIT 30) ${sort('o')}`,
     +!!a.account,...(admin?[]:[a.sub]));
-  return {orders:found.map(o=>({...snapshotFromRow(o),...(admin?{delay:classifyDelay(o)}:{})}))};
+  return {orders:found.map(o=>({...snapshotFromRow(o,a),...(admin?{delay:classifyDelay(o)}:{})}))};
 }
 export async function snapshot(db,a,id) {
-  return snapshotFromRow(await trackingRow(db,a,id));
+  return snapshotFromRow(await trackingRow(db,a,id),a);
 }
-export function snapshotFromRow(o) {
+/** `a` is who will read it, as in orderJson(). */
+export function snapshotFromRow(o,a) {
   const rider=o.rider_id && !terminal(o) ? {lat:o.rider_lat,lng:o.rider_lng,seen_ms:o.seen_ms,
     online:o.seen_ms>o.now_ms-60000} : null;
   const shop={lat:o.shop_lat,lng:o.shop_lng};
@@ -39,7 +40,7 @@ export function snapshotFromRow(o) {
     const distance=o.status==='PICKED_UP'?meters(rider,o):meters(rider,shop)+meters(shop,o);
     seconds=travelSeconds(distance)+(o.status==='READY'?120:0);
   }
-  return {...orderJson(o),rider_location:rider,eta_seconds:seconds,
+  return {...orderJson(o,a),rider_location:rider,eta_seconds:seconds,
     eta:seconds===null?null:new Date(o.now_ms+seconds*1000).toISOString(),
     // Evaluation orders keep exactly the published fields.
     ...(o.account?{restaurant:{id:o.restaurant_id,name:o.shop_name,location:shop},
@@ -48,6 +49,8 @@ export function snapshotFromRow(o) {
 
 // Each subscriber was independently authorized by snapshot(). Order ownership
 // is immutable. Only connected orders have cached state or a recovery timer.
+// All subscribers of an order share one snapshot. Customers and admins may see the same,
+// riders may not, so the track route refuses them.
 export function trackingHub(db,metrics) {
   const orders=new Map(),riders=new Map();
   function index(entry,rider) {

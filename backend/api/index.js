@@ -22,6 +22,8 @@ async function route(req,env,ctx) {
     // The local Node runner has independent queue workers. Edge jobs start after yielding.
     if(ctx) ctx.waitUntil(background(env).catch(e=>console.error('Dispatch retry',e)));
   };
+  // Open streams of these orders show at once that the rider is gone.
+  const refresh=ids=>{ for(const id of ids) env.hub?.refresh(id); };
   if(get && (path==='/' || path==='/docs')) return new Response(docs,{headers:{'content-type':'text/html; charset=utf-8'}});
   if(get && path==='/openapi.json') return response(spec);
   if(get && path==='/health') {
@@ -63,9 +65,13 @@ async function route(req,env,ctx) {
   admitActor(peer,a.sub);
   if(get && path==='/api/auth/me') return response(await profile(env,a));
   if(post && path==='/api/auth/logout') {
-    const cookies=await logOut(req,db,a);
+    const {cookies,released}=await logOut(req,db,a);
+    refresh(released);
     if(a.session) endStreams(a.session);
-    if(a.role==='rider') env.onCapacity?.();
+    if(a.role==='rider') {
+      env.onCapacity?.();
+      wake();
+    }
     return withCookies(response({ok:true}),cookies);
   }
   if(post && path==='/api/accounts') return response(await addStaff(db,a,await json()),201);
@@ -126,11 +132,12 @@ async function route(req,env,ctx) {
       return response(result);
     }
     if(post && action==='availability' && !offer) {
-      const result=await setAvailable(db,a,await json());
-      // Either way dispatch has something to do now: pass work on, or use the free rider.
+      const {available,released}=await setAvailable(db,a,await json());
+      refresh(released);
+      // Either way dispatch has something to do now: find another rider, or use this free one.
       env.onCapacity?.();
       wake();
-      return response(result);
+      return response({id,available});
     }
     if(get && action==='offers' && !offer) {
       const result=await offersFor(db,a);

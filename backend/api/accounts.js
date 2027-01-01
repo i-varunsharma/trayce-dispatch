@@ -5,6 +5,7 @@ import {createHash,createHmac,randomBytes,scrypt,timingSafeEqual} from 'node:cry
 import {promisify} from 'node:util';
 import {NOW,check,coords,one,rows,sql,str,uid,valid,xyz} from './common.js';
 import {accountOnly,allow,limit} from './auth.js';
+import {goOffline} from './dispatch.js';
 
 const COOKIE='trayce_session';
 const SESSION_SECONDS=7*86400;
@@ -113,13 +114,13 @@ export async function logIn(req,env,peer,body) {
   return openSession(req,env,account);
 }
 export async function logOut(req,db,actor) {
-  await db.batch([
-    sql(db,'DELETE FROM sessions WHERE token_hash=?',actor.session??''),
-    // A rider who logs out is going home. Evaluation riders have no such switch.
-    sql(db,"UPDATE actors SET available=0 WHERE id=? AND role='rider' AND account=1",actor.sub)
-  ]);
+  const end=sql(db,'DELETE FROM sessions WHERE token_hash=?',actor.session??'');
+  // A rider who logs out is going home, in every browser. Evaluation riders have no such switch.
+  const rider=actor.role==='rider' && actor.account;
+  const released=rider?await goOffline(db,actor.sub,end):[];
+  if(!rider) await db.batch([end]);
   // The device cookie stays. It is there for the next login.
-  return [setCookie(req,COOKIE,'',0)];
+  return {cookies:[setCookie(req,COOKIE,'',0)],released};
 }
 /** Turns the cookie into the same {sub, role, exp} that a bearer token gives, marked as an account. */
 export async function signedIn(req,db) {

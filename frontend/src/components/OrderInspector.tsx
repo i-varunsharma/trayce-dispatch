@@ -254,7 +254,7 @@ function Overview(props: { order: OrderDetail; following: boolean; onFollow: ((r
           <Fact label="Restaurant">
             {restaurant.name ?? <span className="font-mono" title={restaurant.id}>{shortId(restaurant.id)}</span>}
           </Fact>
-          <Fact label="Drop-off">{area(order.customer.location)}</Fact>
+          <Fact label="Drop-off">{order.customer.location ? area(order.customer.location) : <NotShared />}</Fact>
           <Fact label="Placed">{formatClock(order.createdMs)}</Fact>
           <Fact label="Last change">{formatAgo(order.now - order.updatedMs)}</Fact>
         </dl>

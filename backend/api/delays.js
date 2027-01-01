@@ -43,10 +43,11 @@ export function classifyDelay(o,limits=thresholds) {
   const closed=o.status==='DELIVERED' || o.status==='CANCELLED';
   const pingAge=!closed && o.rider_id ? elapsed(o.seen_ms,now) : null;
   const stale=pingAge!==null && pingAge>=60000;
-  // Legacy ready_ms proves when food was ready, but cannot prove when the
-  // current search began. Pending offer expiry never restarts that search.
+  // The current search began when the last rider was lost, otherwise at readiness, or later if someone
+  // repeated it. searchAge in dispatch.js follows the same rule. Pending offer expiry never restarts it.
+  // Legacy ready_ms proves when food was ready, but cannot prove when the search began.
   const waiting=o.status==='READY' && !o.rider_id;
-  const waitStart=waiting ? o.revoked_ms??o.ready_event_ms : null;
+  const waitStart=waiting ? Math.max(o.revoked_ms??o.ready_event_ms??0,o.search_started_ms??0)||null : null;
   const readyEnd=o.status==='READY' ? now :
     o.status==='CANCELLED' ? o.cancelled_ms : o.pickup_ms;
 

@@ -47,7 +47,7 @@ export function OrderTracker(props: {
   // After a reassignment the old rider is gone, so following ends for good.
   if (followId !== null && followId !== followTarget) setFollowId(null);
   const selection = detail ? ({ kind: 'order', id: detail.id } as const) : null;
-  const center = props.center ?? detail?.customer.location;
+  const center = props.center ?? detail?.customer.location ?? undefined;
 
   /** On small screens the panel sits below the map, so focus also brings it into view. */
   function show(next: InspectorTab) {

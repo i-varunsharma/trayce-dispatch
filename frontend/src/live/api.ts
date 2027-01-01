@@ -109,7 +109,8 @@ export function parseOrder(value: unknown): OrderSnapshot {
     customer_id: string(source, 'customer_id'),
     restaurant_id: string(source, 'restaurant_id'),
     rider_id: nullable(source, 'rider_id', string),
-    delivery_location: point(source['delivery_location'], 'delivery_location'),
+    // Only an explicit null means hidden. A missing one is a broken answer.
+    delivery_location: source['delivery_location'] === null ? null : point(source['delivery_location'], 'delivery_location'),
     items: Array.isArray(items) ? items.map(item) : [],
     created_at: isoDate(source, 'created_at'),
     updated_at: isoDate(source, 'updated_at'),

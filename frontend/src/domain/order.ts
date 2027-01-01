@@ -48,7 +48,8 @@ export interface OrderSnapshot {
   customer_id: string;
   restaurant_id: string;
   rider_id: string | null;
-  delivery_location: LatLng;
+  /** Null for a rider with a login who does not have the order, or not any more. */
+  delivery_location: LatLng | null;
   items: OrderItem[];
   created_at: string;
   updated_at: string;
