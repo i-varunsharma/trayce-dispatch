@@ -20,6 +20,18 @@ const LIMITS={DELAY_PAYMENT_SECONDS:'30',DELAY_RESTAURANT_SECONDS:'30',DELAY_PRE
   DELAY_DISPATCH_SECONDS:'45',DELAY_PICKUP_SECONDS:'60'};
 const PING_MS={riding:1500,idle:5000};
 
+const ENDED={
+  idle:'This sample was closed because nobody was watching it.',
+  expired:'This sample reached its time limit.',
+  stopped:'This sample was closed.',
+  failed:'The sample backend stopped unexpectedly.'
+};
+
+// A queued task can outlive the runner's lookup. Both paths must explain the same closure.
+export function checkSessionOpen(reason) {
+  check(!reason,410,'DEMO_ENDED',ENDED[reason]??'This sample has ended');
+}
+
 export async function startSession({pace=1,backend=new URL('./backend.js',import.meta.url),startMs=10000}={}) {
   const file=createSample();
   const secret=()=>randomBytes(32).toString('hex');
@@ -78,7 +90,7 @@ class Session {
   /** One change at a time. A click and the automation can never act on the same state twice. */
   exclusive(task) {
     const run=this.work.then(()=>{
-      check(!this.over,410,'DEMO_ENDED','This sample has ended');
+      checkSessionOpen(this.over);
       return task();
     });
     this.work=run.catch(()=>{});

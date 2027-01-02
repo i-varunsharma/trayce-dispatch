@@ -282,6 +282,26 @@ describe('live demo runner',{concurrency:true},()=>{
     assert.equal(left.runner.sessions.size,0);
   });
 
+  test('a queued view and a later lookup report the same backend failure',async t=>{
+    const g=await gateway(t);
+    const c=await g.start();
+    // The runner already found this session. Fail it before the queued view can run.
+    const view=c.session.view.bind(c.session);
+    c.session.view=()=>{
+      const pending=view();
+      c.session.fail();
+      return pending;
+    };
+    const queued=await g.send('GET','/session',c.key);
+    const later=await g.send('GET','/session',c.key);
+    for(const reply of [queued,later]) {
+      assert.equal(reply.status,410);
+      assert.equal(reply.data.error.code,'DEMO_ENDED');
+      assert.match(reply.data.error.message,/stopped unexpectedly/);
+    }
+    assert.deepEqual(queued.data,later.data);
+  });
+
   test('a crashed backend ends the sample with a reason',async t=>{
     const g=await gateway(t);
     const c=await g.start();

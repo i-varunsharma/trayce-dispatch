@@ -8,8 +8,10 @@ Use a single long-running Node 24 service with one persistent volume. The reposi
 - [ ] Run `npm run verify` with Node 24. Inspect the audit output and tail latencies. Check the [performance report](PERFORMANCE.md) for the scope of the measurements.
 - [ ] Confirm authorization to publish and deploy, provider quotas and the expected service and storage costs. Keep all test credentials private.
 
-- [ ] For the revision that renames `dashboard/` to `frontend/`: change Root Directory in the Vercel project from `dashboard` to `frontend` right before the merge. Until then `main` still builds from `dashboard`, and every preview of the new branch fails with "The specified Root Directory "dashboard" does not exist".
-- [ ] Deploy the backend before the dashboard, or together. Every Vercel deployment, previews included, talks to the production backend named in `frontend/vercel.json`. While that backend has no accounts, the simulation and Live order work on a preview, and the login page says that this server does not have accounts yet.
+- [ ] Set Root Directory in the Vercel project to `frontend`. The folder was called `dashboard` until pull request #4, which is merged. With the old value every build fails with "The specified Root Directory "dashboard" does not exist", and the hosted page stays at its last good build. See [what runs where](../README.md#what-runs-where).
+- [ ] Before merging, open the Vercel preview of the pull request and check that the new page and its login form load.
+- [ ] Use a preview for reading only. Every Vercel deployment, previews included, talks to the production backend named in `frontend/vercel.json`. That backend has had accounts since 2 January 2027, so a sign-up or an order on a preview is stored in production.
+- [ ] Deploy the backend before the dashboard, or together, when the page needs something new from the API.
 - [ ] Check that CI is green before merging. Railway deploys `main` without waiting for it, unless "Wait for CI" is turned on.
 
 ## Service configuration
