@@ -132,7 +132,7 @@ Endpoints the dashboard would need in order to show a real fleet are listed in t
 
 ## Deploy on Vercel
 
-The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app) redeploys on every push to `main`. On 2 January 2027 it still shows the version of 26 December 2026, without login, because the project's Root Directory is still `dashboard`. See [what runs where](../README.md#what-runs-where). To host your own:
+The hosted copy at [trayce-dispatch.vercel.app](https://trayce-dispatch.vercel.app) redeploys on every push to `main`. On 2 January 2027 it still shows the version of 26 December 2026, without login, because the later builds failed. See [what runs where](../README.md#what-runs-where). To host your own:
 
 1. Import the repository and set **Root Directory** to `frontend`. Leave "Include source files outside of the Root Directory" at its default. The build does not need them.
 2. Deploy. No environment variables are needed, because the defaults already point at the production backend. To state them explicitly, set:
