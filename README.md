@@ -76,9 +76,9 @@ Done means the feature is built and the listed tests cover it. Partial means it 
 | Accounts · Sign up, log in and log out with four roles | Done. On the hosted backend, no page yet | [accounts.js](backend/api/accounts.js), [0006_accounts.sql](database/migrations/0006_accounts.sql) | [accounts](backend/tests/accounts.test.js), [dashboard](frontend/tests/account.test.tsx) | No email verification, password change or password reset. Payment is a test payment. Login limits reset on restart |
 | Accounts · Kept apart from evaluation actors | Done. On the hosted backend, no page yet | [0007_account_side.sql](database/migrations/0007_account_side.sql), [dispatch.js](backend/api/dispatch.js) | [separation](backend/tests/separation.test.js) | One database holds both sides |
 | Accounts · Restaurant menus, priced by the server | Done. On the hosted backend, no page yet | [menu.js](backend/api/menu.js) | [menu](backend/tests/menu.test.js), [dashboard](frontend/tests/account.test.tsx) | Names and prices only: no photos, categories, stock counts, tax or delivery fee. Up to 100 dishes |
-| Accounts · Checkout that survives lost answers and a reload | Done, not released | [checkout.ts](frontend/src/account/checkout.ts), [orders.js](backend/api/orders.js) | [dashboard](frontend/tests/account.test.tsx), [storage](frontend/tests/checkout.test.ts), [menu](backend/tests/menu.test.js) | Remembered for one day, in one browser. Another device starts a new order |
+| Accounts · Checkout that survives lost answers and a reload | Done. Server part on the hosted backend, no page yet | [checkout.ts](frontend/src/account/checkout.ts), [orders.js](backend/api/orders.js) | [dashboard](frontend/tests/account.test.tsx), [storage](frontend/tests/checkout.test.ts), [menu](backend/tests/menu.test.js) | Remembered for one day, in one browser. Another device starts a new order |
 | Accounts · Search for a rider again, and cancel buttons | Done. On the hosted backend, no page yet | [dispatch.js](backend/api/dispatch.js) | [search](backend/tests/search.test.js), [dashboard](frontend/tests/account.test.tsx) | Three repeats for each order. A repeat is counted on the order but is not an event in its history |
-| Accounts · Riders go offline by choice, and see the exact address only while they have the order | Done. Older version on the hosted backend, no page yet | [actors.js](backend/api/actors.js), [dispatch.js](backend/api/dispatch.js) | [rider](backend/tests/rider.test.js), [dashboard](frontend/tests/account.test.tsx) | Distances are straight lines. No decline button, so an unwanted offer has to expire |
+| Accounts · Riders go offline by choice, and see the exact address only while they have the order | Done. On the hosted backend, no page yet | [actors.js](backend/api/actors.js), [dispatch.js](backend/api/dispatch.js) | [rider](backend/tests/rider.test.js), [dashboard](frontend/tests/account.test.tsx) | Distances are straight lines. No decline button, so an unwanted offer has to expire |
 
 ### Dispatch race tests
 
@@ -375,7 +375,7 @@ The first command includes tests, the idle queue, geo, SSE, lock, capacity-relea
 
 ### Measured local results
 
-The backend suite now passes 187/187 tests, 17 of them for the live demo and 64 for accounts, menus, separation, repeated searches and riders. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
+The backend suite now passes 188/188 tests, 18 of them for the live demo and 64 for accounts, menus, separation, repeated searches and riders. The benchmark numbers in this section come from the earlier full verification on 24 December 2026, when the suite had 90 tests, and predate the latest dispatch, order and tracking fixes. That local macOS arm64 run on Node 24.24.0 delivered all 300 orders with 100 moving riders, five restaurants, 25 streams and one dispatch worker. All reached READY in 119.616 seconds. The final delivery arrived at 122.428 seconds. The audit checked 2,400 events and found zero overlapping owners, overloads or row mismatches.
 
 READY-to-offer p50/p95/p99 was 1/7/7 ms. READY-to-accept p95 was 802 ms including the simulated rider polling cycle. Capacity release to offer p95 was 4 ms in a separate one-rider test. The surge fixture used two riders inside 5 km and one additional rider beyond 5 km, pairing six orders into three compatible pickups. Strict nearest-rider preference still applies.
 
@@ -383,24 +383,13 @@ Location p99 improved from 91.26 to 9.09 ms in the same local workload. Peak RSS
 
 ## What runs where
 
-State on 2 January 2027. The three versions differ, so a feature in this repository is not always a feature of the hosted service.
+State on 2 January 2027, after pull request #5 was merged. The hosted backend and the hosted page run different versions, so a feature in this repository is not always a feature of the hosted service.
 
 | Part | Version | What it has |
 | --- | --- | --- |
-| Hosted backend on Railway | `main` at c1e5302, deployed on 2 January 2027 | The published API, plus accounts, menus, repeated searches and the offline switch. The account features were tested locally, not on the hosted service. It still has the problems that the next table lists |
-| Hosted dashboard on Vercel | `main` at 37032ff, built on 26 December 2026 | Browser simulation and Live order. No login, and no live demo. The build of c1e5302 failed, because the Vercel project still looks for the folder `dashboard`, which is now `frontend` |
-| Branch `fix/dispatch-checkout-privacy` | Not merged, not deployed | Everything in this README, with the fixes below |
-
-Fixed on the branch only:
-
-| Problem in c1e5302 | After the fix |
-| --- | --- |
-| A rider who had gone offline or logged out could still pick up for a moment | Offers and orders not picked up yet go back in the same transaction |
-| A price or a sold-out dish could change while an order was being written | The order is refused, and nothing is stored |
-| After a repeated search the delay report still counted the old wait | The wait starts again. The age of the food does not |
-| After a lost answer and a reload, the same cart became a second order | The browser remembers the first try, and the server returns that order |
-| A rider kept the exact address after delivery | The server sends it only while the rider has the order |
-| A lost answer to a delivery left the address on the rider's screen | The page hides it until the server answers |
+| Hosted backend on Railway | `main` at c792947, deployed on 2 January 2027. Every merge to `main` deploys by itself | The published API, plus accounts, menus, repeated searches and the offline switch, with the dispatch, checkout and privacy fixes of 2 January. The account features were tested locally, not on the hosted service |
+| Hosted dashboard on Vercel | `main` at 37032ff, built on 26 December 2026 | Browser simulation and Live order. No login, and no live demo. The builds of c1e5302 and c792947 failed. The Vercel project still looked for the folder `dashboard`, which is now `frontend`, when a build log was last read on 1 January |
+| Live demo | Not hosted | Runs on a local copy only, with `npm run demo:live` |
 
 ## Deployment notes
 
@@ -435,4 +424,6 @@ Built with AI assistants. This log uses the Git history, the local handover note
 | 1 Jan 2027 | Claude Code | After an independent review: stopped test payments on cancelled orders, let riders go offline by choice and see the trip, made checkout retries safe across restaurants, and limited the demo's cleanup to its own files | Each fix began with a failing test, and guards were broken on purpose to check that a test notices. Then 169 of 169 backend and 187 of 187 dashboard tests passed. A database written by main, with an order in every state, was upgraded and each open order delivered |
 | 2 Jan 2027 | Claude Code | After a second review: going offline hands back open work in the same transaction, a menu change during checkout refuses the order, a repeated search starts its own wait, checkouts survive a reload, and riders lose the exact address after delivery | Each problem was first shown by failing tests. 47 guards were then broken one at a time, and the tests that missed four of them were strengthened. Then 187 of 187 backend and 224 of 224 dashboard tests passed |
 | 2 Jan 2027 | Claude Code | After the fixes were reviewed again: a lost answer to a delivery, to going offline or to logging out now also removes the address from the rider's page | Reproduced in Chromium first. 9 of the 11 new tests failed before the fix, the other two check that an address is kept when nothing changed. Then 187 of 187 backend and 235 of 235 dashboard tests passed |
+| 2 Jan 2027 | ChatGPT | Read the failed CI run of c792947, reproduced the race behind it in the live demo, and wrote the fix with a test | Passed on by the owner as a tested patch. The next row has the second check |
+| 2 Jan 2027 | Claude Code | Reviewed and applied that patch, so a sample that ends always gives its real reason, and corrected the hosted versions in this README | The new test fails without the fix, with the same message as in CI. 28 answers from before and after have the same status and error code. Then 188 of 188 backend and 235 of 235 dashboard tests passed |
 | Date not recorded | ChatGPT | Helped write prompts and read the review reports | No separate check is recorded |

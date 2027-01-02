@@ -4,16 +4,10 @@ import {createHash,randomBytes} from 'node:crypto';
 import http from 'node:http';
 import {localOnly,readJson,relay,sendError,sendJson} from './gateway.js';
 import {HttpError,check} from '../api/common.js';
-import {startSession} from './session.js';
+import {checkSessionOpen,startSession} from './session.js';
 
 const PREFIX='/live-demo';
 const MAX_STREAMS=3;
-const ENDED={
-  idle:'This sample was closed because nobody was watching it.',
-  expired:'This sample reached its time limit.',
-  stopped:'This sample was closed.',
-  failed:'The sample backend stopped unexpectedly.'
-};
 const digest=key=>createHash('sha256').update(key).digest('hex');
 
 export function createRunner({maxSessions=4,ttlMs=15*60000,idleMs=60000,startsPerMinute=20,...options}={}) {
@@ -47,8 +41,7 @@ export function createRunner({maxSessions=4,ttlMs=15*60000,idleMs=60000,startsPe
     const id=key && digest(key);
     const session=sessions.get(id);
     if(!session) {
-      const reason=ended.get(id);
-      check(!reason,410,'DEMO_ENDED',ENDED[reason]);
+      checkSessionOpen(ended.get(id));
       throw new HttpError(401,'UNAUTHORIZED','Unknown sample');
     }
     session.active=Date.now();
